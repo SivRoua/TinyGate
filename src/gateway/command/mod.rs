@@ -1,101 +1,21 @@
 //! Transport-independent set_power ingress and durable result outbox.
 mod journal;
+pub mod model;
+
+pub use model::Work;
+pub(crate) use model::utc_now;
+pub use model::{
+    Failure, MAX_COMMAND_ID_BYTES, MAX_TTL_MS, Outcome, ResultEvent, SetPower, Store, SubmitError,
+    set_network_time,
+};
 
 use crate::gateway::device::DeviceId;
 use embassy_time::{Duration, Instant};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
-use serde::{Deserialize, Serialize};
+use journal::Journal;
 use std::sync::{Mutex, OnceLock};
 
-use journal::Journal;
-
-const MAX_TTL_MS: u64 = 30_000;
-const MAX_COMMAND_ID_BYTES: usize = 128;
 static JOURNAL: OnceLock<Mutex<Journal>> = OnceLock::new();
-static NETWORK_TIME: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
-
-/// Call after a trusted clock synchronization. Clear on loss of clock validity.
-pub fn set_network_time(epoch_ms: Option<u64>) {
-    *NETWORK_TIME.lock().unwrap() = epoch_ms.map(|ms| (ms, Instant::now()));
-}
-
-pub(crate) fn utc_now() -> Option<u64> {
-    NETWORK_TIME
-        .lock()
-        .unwrap()
-        .map(|(ms, instant)| ms.saturating_add(instant.elapsed().as_millis()))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetPower {
-    pub command_id: String,
-    pub device: DeviceId,
-    pub endpoint: u8,
-    pub on: bool,
-    /// Backend-assigned expiry; local callers must pass None.
-    pub expires_at_ms: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Failure {
-    ClockUnsynced,
-    DeviceOffline,
-    UnsupportedAction,
-    DeviceTimeout,
-    ExecutionUncertain,
-    Rejected,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Outcome {
-    Accepted,
-    Succeeded,
-    Failed(Failure),
-    Expired,
-}
-
-impl Outcome {
-    pub(super) fn terminal(self) -> bool {
-        self != Self::Accepted
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResultEvent {
-    pub command: SetPower,
-    pub outcome: Outcome,
-}
-
-#[derive(Debug)]
-pub enum SubmitError {
-    Invalid,
-    Conflict,
-    Full,
-    StorageUnavailable,
-}
-
-pub(crate) struct Work {
-    pub command: SetPower,
-    pub local_deadline: Option<Instant>,
-    pub recovery: bool,
-    pub was_accepted: bool,
-}
-
-impl Work {
-    pub fn deadline(&self) -> Result<Instant, Outcome> {
-        if let Some(expires) = self.command.expires_at_ms {
-            let now = utc_now().ok_or(Outcome::Failed(Failure::ClockUnsynced))?;
-            let left = expires
-                .checked_sub(now)
-                .filter(|left| *left > 0)
-                .ok_or(Outcome::Expired)?;
-            Ok(Instant::now() + Duration::from_millis(left.min(MAX_TTL_MS)))
-        } else {
-            self.local_deadline
-                .ok_or(Outcome::Failed(Failure::ExecutionUncertain))
-        }
-    }
-}
 
 pub(crate) fn init(partition: EspDefaultNvsPartition) -> anyhow::Result<()> {
     let journal = Journal::open(partition)?;
@@ -150,13 +70,21 @@ pub fn acknowledge(result: &ResultEvent) -> anyhow::Result<()> {
     journal.lock().unwrap().acknowledge(result)
 }
 
-pub(crate) fn next_work(recovery: bool) -> Option<Work> {
-    JOURNAL.get()?.lock().unwrap().next_work(recovery)
-}
+/// Production adapter for [`Store`]. The journal stays behind its own mutex so
+/// ingress and the access service never share a mutable borrow.
+pub struct GlobalStore;
 
-pub(crate) fn record(command_id: &str, outcome: Outcome) -> anyhow::Result<()> {
-    let journal = JOURNAL
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("command journal unavailable"))?;
-    journal.lock().unwrap().record(command_id, outcome)
+impl Store for GlobalStore {
+    fn next(&mut self, recovery: bool) -> Option<Work> {
+        JOURNAL.get()?.lock().unwrap().next_work(recovery)
+    }
+
+    fn record(&mut self, command_id: &str, outcome: Outcome) -> anyhow::Result<()> {
+        JOURNAL
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("command journal unavailable"))?
+            .lock()
+            .unwrap()
+            .record(command_id, outcome)
+    }
 }

@@ -1,68 +1,71 @@
-//! Firmware assembly: the composition root.
-//!
-//! This is the only module that decides which capability runs on which
-//! executor. Everything it assembles comes from two sides: product
-//! capabilities in `gateway/` and their hardware adapters in `drivers/`.
+//! Firmware composition root: board probes, identity, UI thread, main executor.
 use crate::gateway::{self, command, identity};
 use crate::ui::{self, Ui};
 use anyhow::Result;
+use embassy_executor::{Executor, SpawnError, SpawnToken, Spawner};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use log::info;
+use static_cell::StaticCell;
 
 pub mod board;
 mod runtime;
 
+static UI_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+static MAIN_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+
 /// Assemble the gateway and run the dual-executor loop. Never returns while
 /// the firmware is healthy.
 pub fn run() -> Result<()> {
-    // Board assembly: each probe degrades individually and never blocks.
-    let hw = board::Hardware::probe();
-    hw.log_system()?;
-    let _ = hw; // lives for the whole firmware run; the loop below never exits
+    let hardware = board::Hardware::probe();
+    hardware.log_system()?;
 
-    // Connection identity per the contracts: persistent boot counter,
-    // boot-scoped boot_id, climbing seq.
-    let ident = match EspDefaultNvsPartition::take() {
+    let identity = boot_identity();
+    info!(
+        "Identity: gateway_id={} boot_id={} boot_counter={}",
+        identity.gateway_id(),
+        identity.boot_id,
+        identity.boot_counter
+    );
+
+    spawn_ui(Ui::new())?;
+    MAIN_EXECUTOR
+        .init(Executor::new())
+        .run(|spawner| spawn(spawner, gateway::access::zigbee::coordinator_service()))
+}
+
+fn boot_identity() -> identity::Identity {
+    match EspDefaultNvsPartition::take() {
         Ok(partition) => {
-            let ident = identity::Identity::from_partition(partition.clone());
+            let identity = identity::Identity::from_partition(partition.clone());
             if let Err(err) = command::init(partition) {
                 log::warn!("Command journal unavailable: {err:#}");
             }
-            ident
+            identity
         }
         Err(_) => identity::Identity::load(),
-    };
-    info!(
-        "Identity: gateway_id={} boot_id={} boot_counter={}",
-        ident.gateway_id(),
-        ident.boot_id,
-        ident.boot_counter
-    );
-    let _ = ident; // consumed by the uplink milestone
+    }
+}
 
-    // The screen runs on its own low-priority executor thread (DESIGN.md:
-    // never block radio timing); it receives everything over the bus.
-    // Executors are firmware-lifetime objects: leaked on purpose.
-    let screen = Ui::new();
+/// The screen gets its own low-priority executor thread. Without a panel the
+/// firmware keeps running degraded and the thread is never created.
+fn spawn_ui(screen: Option<Ui>) -> Result<()> {
+    let Some(screen) = screen else {
+        return Ok(());
+    };
     std::thread::Builder::new()
         .name("ui".into())
         .stack_size(12 * 1024)
         .spawn(move || {
-            let Some(screen) = screen else {
-                return; // no OLED probed: keep running degraded
-            };
-            let executor = Box::leak(Box::new(embassy_executor::Executor::new()));
-            executor.run(|spawner| {
-                let token = ui::task::ui_task(screen).expect("spawn UI task");
-                spawner.spawn(token);
-            });
-        })
-        .map_err(|err| anyhow::anyhow!("spawn UI thread: {err}"))?;
+            UI_EXECUTOR
+                .init(Executor::new())
+                .run(|spawner| spawn(spawner, ui::task::ui_task(screen)))
+        })?;
+    Ok(())
+}
 
-    // Main executor: radio access services, timers and later the uplink.
-    let executor = Box::leak(Box::new(embassy_executor::Executor::new()));
-    executor.run(|spawner| {
-        let token = gateway::access::zigbee::coordinator_service().expect("spawn Zigbee service");
-        spawner.spawn(token);
-    })
+fn spawn(spawner: Spawner, task: Result<SpawnToken<impl Sized>, SpawnError>) {
+    match task {
+        Ok(token) => spawner.spawn(token),
+        Err(err) => log::error!("Could not spawn task: {err:?}"),
+    }
 }

@@ -1,4 +1,4 @@
-//! Run the actual gateway service with simulated radio events and NVS records.
+//! Host harness: the Zigbee policy runs against a fake radio and memory store.
 #![allow(dead_code)]
 
 extern crate self as esp_idf_svc;
@@ -11,90 +11,25 @@ pub mod command;
 pub mod device;
 #[path = "../../../src/gateway/event.rs"]
 pub mod event;
-#[path = "../../../src/gateway/access/zigbee/mod.rs"]
-pub mod zigbee;
+#[path = "../../../src/gateway/access/zigbee/service.rs"]
+pub mod service;
 #[path = "../../../src/drivers/radio/zigbee_event.rs"]
 pub mod zigbee_event;
 
-mod gateway {
+pub mod gateway {
     pub use crate::{bus, command, device, event};
 }
 
-mod drivers {
+pub mod drivers {
     pub mod radio {
         pub use crate::zigbee_event;
-
-        pub mod zigbee {
-            pub use crate::zigbee_event::*;
-            use anyhow::Result;
-
-            #[derive(Clone, Copy)]
-            pub struct Status {
-                pub ready: bool,
-                pub channel: u8,
-                pub pan_id: u16,
-                pub last_peer: u16,
-                pub dropped_events: u32,
-            }
-
-            #[derive(Default)]
-            pub struct Coordinator {
-                pub writes: Vec<(Target, [u8; 8], bool, u32)>,
-                pub reads: Vec<(Target, u16, u32)>,
-                pub resolutions: Vec<u16>,
-                pub onoff_error: Option<OnOffError>,
-            }
-
-            impl Coordinator {
-                pub fn new() -> Result<Self> {
-                    Ok(Self::default())
-                }
-                pub fn status(&self) -> Result<Status> {
-                    anyhow::bail!("fixture supplies status")
-                }
-                pub fn poll(&mut self) -> Result<Option<Event>> {
-                    Ok(None)
-                }
-                pub fn permit_join(&mut self, _: u8) -> Result<()> {
-                    Ok(())
-                }
-                pub fn resolve(&mut self, address: u16) -> Result<()> {
-                    self.resolutions.push(address);
-                    Ok(())
-                }
-                pub fn address_for(&mut self, _: [u8; 8]) -> Result<u16> {
-                    anyhow::bail!("unknown address")
-                }
-                pub fn discover(&mut self, _: u16) -> Result<()> {
-                    Ok(())
-                }
-                pub fn bind(&mut self, _: Target, _: [u8; 8], _: u32) -> Result<()> {
-                    Ok(())
-                }
-                pub fn reporting(&mut self, _: Target, _: Reporting, _: u32) -> Result<()> {
-                    Ok(())
-                }
-                pub fn read(&mut self, target: Target, attribute: u16, id: u32) -> Result<()> {
-                    self.reads.push((target, attribute, id));
-                    Ok(())
-                }
-                pub fn onoff(
-                    &mut self,
-                    target: Target,
-                    ieee: [u8; 8],
-                    on: bool,
-                    id: u32,
-                ) -> std::result::Result<(), OnOffError> {
-                    if let Some(error) = self.onoff_error.take() {
-                        return Err(error);
-                    }
-                    self.writes.push((target, ieee, on, id));
-                    Ok(())
-                }
-            }
-        }
     }
 }
+
+// Keep the std timer-queue implementation linked even though this harness
+// never starts an executor.
+#[allow(dead_code)]
+const _: fn() -> embassy_executor::Executor = embassy_executor::Executor::new;
 
 pub mod nvs {
     use anyhow::Result;
@@ -138,5 +73,351 @@ pub mod nvs {
                 .insert(key.to_owned(), value.to_vec());
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{Failure, Outcome, SetPower, Store, Work};
+    use crate::device::DeviceId;
+    use crate::service::{Phase, Service};
+    use crate::zigbee_event::{
+        Attribute, Event, OnOffError, Payload, Radio, Reporting, Source, Status, Target,
+        VALUE_CAPACITY,
+    };
+    use anyhow::Result as AnyResult;
+    use embassy_time::{Duration, Instant};
+
+    const IEEE: [u8; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+    const TARGET: Target = Target {
+        address: 0x1234,
+        endpoint: 2,
+        cluster: 0x0006,
+    };
+    const HEALTHY: Status = Status {
+        ready: true,
+        channel: 15,
+        pan_id: 123,
+        last_peer: 0xffff,
+        dropped_events: 0,
+        join_open: false,
+    };
+
+    #[derive(Default)]
+    struct FakeRadio {
+        writes: Vec<(Target, [u8; 8], bool, u32)>,
+        reads: Vec<(Target, u16, u32)>,
+        resolutions: Vec<u16>,
+        onoff_error: Option<OnOffError>,
+    }
+
+    impl Radio for FakeRadio {
+        fn status(&mut self) -> AnyResult<Status> {
+            anyhow::bail!("fixture supplies status")
+        }
+        fn poll(&mut self) -> AnyResult<Option<Event>> {
+            Ok(None)
+        }
+        fn permit_join(&mut self, _: u8) -> AnyResult<()> {
+            Ok(())
+        }
+        fn resolve(&mut self, address: u16) -> AnyResult<()> {
+            self.resolutions.push(address);
+            Ok(())
+        }
+        fn address_for(&mut self, _: [u8; 8]) -> AnyResult<u16> {
+            anyhow::bail!("unknown address")
+        }
+        fn discover(&mut self, _: u16) -> AnyResult<()> {
+            Ok(())
+        }
+        fn read(&mut self, target: Target, attribute: u16, id: u32) -> AnyResult<()> {
+            self.reads.push((target, attribute, id));
+            Ok(())
+        }
+        fn onoff(
+            &mut self,
+            target: Target,
+            ieee: [u8; 8],
+            on: bool,
+            id: u32,
+        ) -> std::result::Result<(), OnOffError> {
+            if let Some(error) = self.onoff_error.take() {
+                return Err(error);
+            }
+            self.writes.push((target, ieee, on, id));
+            Ok(())
+        }
+        fn bind(&mut self, _: Target, _: [u8; 8], _: u32) -> AnyResult<()> {
+            Ok(())
+        }
+        fn reporting(&mut self, _: Target, _: Reporting, _: u32) -> AnyResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryStore {
+        work: Vec<Work>,
+        recorded: Vec<(String, Outcome)>,
+    }
+
+    impl Store for MemoryStore {
+        fn next(&mut self, recovery: bool) -> Option<Work> {
+            let index = self
+                .work
+                .iter()
+                .position(|work| work.recovery == recovery)?;
+            Some(self.work.remove(index))
+        }
+
+        fn record(&mut self, command_id: &str, outcome: Outcome) -> anyhow::Result<()> {
+            self.recorded.push((command_id.to_owned(), outcome));
+            Ok(())
+        }
+    }
+
+    fn source(target: Target, ieee: [u8; 8], tsn: u8) -> Source {
+        Source {
+            target,
+            ieee,
+            tsn,
+            profile: 0x0104,
+            manufacturer: 0xffff,
+        }
+    }
+
+    fn attribute(target: Target, ieee: [u8; 8], tsn: u8, report: bool) -> Event {
+        let mut bytes = [0; VALUE_CAPACITY];
+        bytes[0] = 1;
+        Event::Attribute(Attribute {
+            source: source(target, ieee, tsn),
+            id: 0,
+            value_type: 0x10,
+            status: 0,
+            is_report: report,
+            payload: Payload::Complete { bytes, len: 1 },
+        })
+    }
+
+    fn sent(id: u32, tsn: u8) -> Event {
+        Event::Transmitted {
+            target: TARGET,
+            request_id: id,
+            tsn,
+            status: 0,
+        }
+    }
+
+    fn work(id: &str, on: bool) -> Work {
+        Work {
+            command: SetPower {
+                command_id: id.to_owned(),
+                device: DeviceId::from_ieee(IEEE).unwrap(),
+                endpoint: TARGET.endpoint,
+                on,
+                expires_at_ms: None,
+            },
+            local_deadline: Some(Instant::now() + Duration::from_secs(5)),
+            recovery: false,
+            was_accepted: false,
+        }
+    }
+
+    fn outcome(service: &Service<MemoryStore>, id: &str) -> Outcome {
+        service
+            .store
+            .recorded
+            .iter()
+            .rev()
+            .find(|(command, _)| command == id)
+            .unwrap()
+            .1
+    }
+
+    fn add_node(service: &mut Service<MemoryStore>, target: Target, ieee: [u8; 8]) {
+        service.event(Event::Join {
+            address: target.address,
+            ieee,
+        });
+        service.event(Event::Endpoint(source(target, ieee, 0)));
+    }
+
+    #[test]
+    fn set_power_requires_fresh_matching_readback_and_survives_faults() {
+        let _lock = bus::TEST_LOCK.lock().unwrap();
+        let mut radio = FakeRadio::default();
+        let mut service = Service::new(MemoryStore::default());
+        service.status(HEALTHY, &mut radio);
+        add_node(&mut service, TARGET, IEEE);
+        add_node(
+            &mut service,
+            Target {
+                address: 0x1235,
+                ..TARGET
+            },
+            [2; 8],
+        );
+
+        service.store.work.push(work("on", true));
+        radio.onoff_error = Some(OnOffError::RouteUnknown);
+        service.tick(Some(&mut radio));
+        assert!(radio.writes.is_empty());
+        assert_eq!(radio.resolutions, [TARGET.address]);
+        assert_eq!(outcome(&service, "on"), Outcome::Accepted);
+
+        service.event(Event::Identity {
+            address: TARGET.address,
+            ieee: IEEE,
+            status: 0,
+        });
+        service.tick(Some(&mut radio));
+        let (target, ieee, on, write_id) = radio.writes[0];
+        assert_eq!((target, ieee, on), (TARGET, IEEE, true));
+        assert_ne!(write_id, 0);
+
+        service.event(sent(write_id, 1));
+        service.tick(Some(&mut radio));
+        let (_, _, read_id) = radio.reads[0];
+        assert_ne!(read_id, write_id);
+
+        // Same value from the wrong peer or an unsolicited report cannot
+        // complete the command.
+        service.event(attribute(
+            Target {
+                address: 0x1235,
+                ..TARGET
+            },
+            [2; 8],
+            2,
+            false,
+        ));
+        service.event(attribute(TARGET, IEEE, 2, true));
+        service.event(sent(read_id, 2));
+        assert_eq!(outcome(&service, "on"), Outcome::Accepted);
+        service.event(attribute(TARGET, IEEE, 2, false));
+        service.tick(Some(&mut radio));
+        assert_eq!(outcome(&service, "on"), Outcome::Succeeded);
+
+        service.store.work.push(work("reject", false));
+        service.tick(Some(&mut radio));
+        let reject_id = radio.writes[1].3;
+        service.event(Event::DefaultResponse {
+            source: source(TARGET, IEEE, 3),
+            command: 0,
+            status: 1,
+        });
+        service.event(sent(reject_id, 3));
+        service.tick(Some(&mut radio));
+        assert_eq!(
+            outcome(&service, "reject"),
+            Outcome::Failed(Failure::Rejected)
+        );
+
+        service.store.work.push(work("late", true));
+        service.tick(Some(&mut radio));
+        let late_id = radio.writes[2].3;
+        let too_late = Instant::now() + Duration::from_secs(6);
+        service.command_event(sent(late_id, 4), too_late);
+        service.tick(Some(&mut radio));
+        assert_eq!(outcome(&service, "late"), Outcome::Expired);
+        service.event(attribute(TARGET, IEEE, 4, false));
+        assert_eq!(outcome(&service, "late"), Outcome::Expired);
+
+        service.store.work.push(work("overflow", false));
+        service.tick(Some(&mut radio));
+        service.status(
+            Status {
+                dropped_events: 1,
+                ..HEALTHY
+            },
+            &mut radio,
+        );
+        service.tick(Some(&mut radio));
+        assert_eq!(
+            outcome(&service, "overflow"),
+            Outcome::Failed(Failure::ExecutionUncertain)
+        );
+
+        radio.onoff_error = Some(OnOffError::RouteChanged);
+        service.store.work.push(work("route-conflict", true));
+        service.tick(Some(&mut radio));
+        service.tick(Some(&mut radio));
+        assert_eq!(
+            outcome(&service, "route-conflict"),
+            Outcome::Failed(Failure::DeviceOffline)
+        );
+        assert_eq!(radio.writes.len(), 4);
+
+        let new_target = Target {
+            address: 0x1236,
+            ..TARGET
+        };
+        add_node(&mut service, new_target, IEEE);
+        service.store.work.push(work("rejoin", true));
+        service.tick(Some(&mut radio));
+        assert_eq!(radio.writes.last().unwrap().0, new_target);
+    }
+
+    #[test]
+    fn marks_reporting_subscribed_only_after_bind_and_configuration_ack() {
+        let _lock = bus::TEST_LOCK.lock().unwrap();
+        let mut radio = FakeRadio::default();
+        let mut service = Service::new(MemoryStore::default());
+        service.status(HEALTHY, &mut radio);
+        add_node(&mut service, TARGET, IEEE);
+
+        let now = Instant::now();
+        service.maintain(&mut radio, now);
+        service.maintain(&mut radio, now);
+        let read = service.setup.as_ref().unwrap();
+        assert_eq!(read.phase, Phase::Read);
+        let read_id = read.id;
+        service.event(sent(read_id, 1));
+        service.event(attribute(TARGET, IEEE, 1, false));
+
+        let later = now + Duration::from_secs(1);
+        service.maintain(&mut radio, later);
+        let bind = service.setup.as_ref().unwrap();
+        assert_eq!(bind.phase, Phase::Bind);
+        let bind_id = bind.id;
+        service.event(Event::Bound {
+            target: TARGET,
+            ieee: [2; 8],
+            request_id: bind_id,
+            status: 0,
+        });
+        assert_eq!(service.setup.as_ref().unwrap().phase, Phase::Bind);
+        service.event(Event::Bound {
+            target: Target {
+                endpoint: TARGET.endpoint + 1,
+                ..TARGET
+            },
+            ieee: IEEE,
+            request_id: bind_id,
+            status: 0,
+        });
+        assert_eq!(service.setup.as_ref().unwrap().phase, Phase::Bind);
+        service.event(Event::Bound {
+            target: TARGET,
+            ieee: IEEE,
+            request_id: bind_id,
+            status: 0,
+        });
+
+        service.maintain(&mut radio, later);
+        let config = service.setup.as_ref().unwrap();
+        assert_eq!(config.phase, Phase::Configure);
+        let config_id = config.id;
+        service.event(sent(config_id, 2));
+        let device = DeviceId::from_ieee(IEEE).unwrap();
+        assert_eq!(service.peers[&device].endpoints[0].phase, Phase::Configure);
+        service.event(Event::ReportingConfigured {
+            source: source(TARGET, IEEE, 2),
+            attribute: u16::MAX,
+            status: 0,
+        });
+        assert_eq!(service.peers[&device].endpoints[0].phase, Phase::Subscribed);
     }
 }
