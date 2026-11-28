@@ -7,8 +7,7 @@ use crate::drivers::radio::zigbee_event::{
 };
 use crate::gateway::bus;
 use crate::gateway::command::{self, Failure, Outcome, Store, Work};
-use crate::gateway::device::{DeviceId, Property, Value};
-use crate::gateway::event::GatewayEvent;
+use crate::gateway::model::{DeviceId, GatewayEvent, Property, Value};
 use embassy_time::{Duration, Instant};
 use log::{info, warn};
 use std::collections::HashMap;

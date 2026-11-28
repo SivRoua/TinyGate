@@ -9,7 +9,7 @@ pub use model::{
     set_network_time,
 };
 
-use crate::gateway::device::DeviceId;
+use crate::gateway::model::DeviceId;
 use embassy_time::{Duration, Instant};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use journal::Journal;

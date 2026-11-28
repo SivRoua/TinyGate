@@ -7,17 +7,15 @@ extern crate self as esp_idf_svc;
 pub mod bus;
 #[path = "../../../src/gateway/command/mod.rs"]
 pub mod command;
-#[path = "../../../src/gateway/device.rs"]
-pub mod device;
-#[path = "../../../src/gateway/event.rs"]
-pub mod event;
-#[path = "../../../src/gateway/access/zigbee/service.rs"]
+#[path = "../../../src/gateway/model.rs"]
+pub mod model;
+#[path = "../../../src/gateway/zigbee/service.rs"]
 pub mod service;
 #[path = "../../../src/drivers/radio/zigbee_event.rs"]
 pub mod zigbee_event;
 
 pub mod gateway {
-    pub use crate::{bus, command, device, event};
+    pub use crate::{bus, command, model};
 }
 
 pub mod drivers {
@@ -80,7 +78,7 @@ pub mod nvs {
 mod tests {
     use super::*;
     use crate::command::{Failure, Outcome, SetPower, Store, Work};
-    use crate::device::DeviceId;
+    use crate::model::DeviceId;
     use crate::service::{Phase, Service};
     use crate::zigbee_event::{
         Attribute, Event, OnOffError, Payload, Radio, Reporting, Source, Status, Target,
@@ -358,6 +356,30 @@ mod tests {
         service.store.work.push(work("rejoin", true));
         service.tick(Some(&mut radio));
         assert_eq!(radio.writes.last().unwrap().0, new_target);
+    }
+
+    #[test]
+    fn recovers_a_local_command_by_readback_without_requiring_a_deadline() {
+        let _lock = bus::TEST_LOCK.lock().unwrap();
+        let mut radio = FakeRadio::default();
+        let mut service = Service::new(MemoryStore::default());
+        service.status(HEALTHY, &mut radio);
+        add_node(&mut service, TARGET, IEEE);
+
+        let mut recovery = work("recover", true);
+        recovery.local_deadline = None;
+        recovery.recovery = true;
+        recovery.was_accepted = true;
+        service.store.work.push(recovery);
+        service.tick(Some(&mut radio));
+
+        // The old code refused to read back because a rebooted local command
+        // has no deadline; it waited out the grace window instead.
+        let (_, _, read_id) = radio.reads[0];
+        service.event(sent(read_id, 7));
+        service.event(attribute(TARGET, IEEE, 7, false));
+        service.tick(Some(&mut radio));
+        assert_eq!(outcome(&service, "recover"), Outcome::Succeeded);
     }
 
     #[test]

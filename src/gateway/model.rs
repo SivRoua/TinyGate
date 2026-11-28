@@ -1,11 +1,8 @@
-//! Device vocabulary shared by every access protocol and by the uplink.
-//!
-//! Shapes align with `contracts/schemas` v1: snake_case property names,
-//! string endpoints, bool/number values. Wire-format concerns (`event_id`,
-//! `seq`, JSON encoding) belong to the event and uplink milestones.
+//! Protocol-neutral device vocabulary and the facts the gateway publishes.
+use serde::{Deserialize, Serialize};
 
 /// Stable Zigbee identity in SDK byte order. Short addresses are only routes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeviceId([u8; 8]);
 
 impl DeviceId {
@@ -45,15 +42,8 @@ impl std::str::FromStr for DeviceId {
     }
 }
 
-/// Access protocol of a device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Protocol {
-    Zigbee,
-    Ble,
-}
-
 /// Known observable properties (contracts: `temperature` degC, `power` bool).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Property {
     Temperature,
     Power,
@@ -63,8 +53,8 @@ impl Property {
     /// Contract field name (`snake_case`, stable).
     pub fn name(&self) -> &'static str {
         match self {
-            Property::Temperature => "temperature",
-            Property::Power => "power",
+            Self::Temperature => "temperature",
+            Self::Power => "power",
         }
     }
 }
@@ -75,6 +65,25 @@ pub enum Value {
     Bool(bool),
     Number(f32),
     Text(&'static str),
+}
+
+/// A radio observation worth showing, and later, uploading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GatewayEvent {
+    RadioZigbee {
+        ready: bool,
+    },
+    PeerPresence {
+        device: DeviceId,
+        address: u16,
+        online: bool,
+    },
+    Property {
+        device: DeviceId,
+        endpoint: u8,
+        property: Property,
+        value: Value,
+    },
 }
 
 #[cfg(test)]

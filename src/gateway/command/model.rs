@@ -23,7 +23,7 @@ pub(crate) fn utc_now() -> Option<u64> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetPower {
     pub command_id: String,
-    pub device: crate::gateway::device::DeviceId,
+    pub device: crate::gateway::model::DeviceId,
     pub endpoint: u8,
     pub on: bool,
     /// Backend-assigned expiry; local callers must pass None.

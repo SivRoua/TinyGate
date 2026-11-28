@@ -1,13 +1,14 @@
 //! Firmware composition root: board probes, identity, UI thread, main executor.
+use crate::drivers::board::{button, rgb};
+use crate::drivers::sys;
 use crate::gateway::{self, command, identity};
 use crate::ui::{self, Ui};
 use anyhow::Result;
 use embassy_executor::{Executor, SpawnError, SpawnToken, Spawner};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
-use log::info;
+use log::{info, warn};
 use static_cell::StaticCell;
 
-pub mod board;
 mod runtime;
 
 static UI_EXECUTOR: StaticCell<Executor> = StaticCell::new();
@@ -16,7 +17,7 @@ static MAIN_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 /// Assemble the gateway and run the dual-executor loop. Never returns while
 /// the firmware is healthy.
 pub fn run() -> Result<()> {
-    let hardware = board::Hardware::probe();
+    let hardware = Hardware::probe();
     hardware.log_system()?;
 
     let identity = boot_identity();
@@ -30,7 +31,68 @@ pub fn run() -> Result<()> {
     spawn_ui(Ui::new())?;
     MAIN_EXECUTOR
         .init(Executor::new())
-        .run(|spawner| spawn(spawner, gateway::access::zigbee::coordinator_service()))
+        .run(|spawner| spawn(spawner, gateway::zigbee::coordinator_service()))
+}
+
+// Board probes: every peripheral degrades individually, so a missing part
+// never blocks the firmware. The OLED is owned by `ui::Ui` instead.
+pub struct Hardware {
+    pub rgb: Option<rgb::Rgb>,
+    pub button: Option<button::Button>,
+}
+
+impl Hardware {
+    /// Probe all board peripherals, degrading each one on failure.
+    pub fn probe() -> Self {
+        Self {
+            rgb: probe_rgb(),
+            button: probe_button(),
+        }
+    }
+
+    /// Log chip, reset and heap state once at boot.
+    pub fn log_system(&self) -> anyhow::Result<()> {
+        let system = sys::system_info()?;
+        info!(
+            "Chip model={} revision={} cores={} reset={} heap={} min_heap={} largest={}",
+            system.chip_model,
+            system.revision,
+            system.cores,
+            system.reset_reason,
+            system.free_heap_bytes,
+            system.minimum_free_heap_bytes,
+            system.largest_free_block_bytes
+        );
+        Ok(())
+    }
+}
+
+fn probe_rgb() -> Option<rgb::Rgb> {
+    match rgb::Rgb::new() {
+        Ok(mut led) => {
+            if let Err(err) = led.set(0, 0, 255, 24) {
+                warn!("RGB init color: {err:#}");
+            }
+            Some(led)
+        }
+        Err(err) => {
+            warn!("RGB unavailable: {err:#}");
+            None
+        }
+    }
+}
+
+fn probe_button() -> Option<button::Button> {
+    match button::Button::new() {
+        Ok(button) => {
+            info!("Button ready: GPIO9 -> GND, pull-up, debounce=30ms long=1000ms");
+            Some(button)
+        }
+        Err(err) => {
+            warn!("Button unavailable: {err:#}");
+            None
+        }
+    }
 }
 
 fn boot_identity() -> identity::Identity {
@@ -58,7 +120,7 @@ fn spawn_ui(screen: Option<Ui>) -> Result<()> {
         .spawn(move || {
             UI_EXECUTOR
                 .init(Executor::new())
-                .run(|spawner| spawn(spawner, ui::task::ui_task(screen)))
+                .run(|spawner| spawn(spawner, ui::ui_task(screen)))
         })?;
     Ok(())
 }

@@ -229,7 +229,7 @@ fn write_blob(nvs: &EspDefaultNvs, key: &str, bytes: &[u8]) -> anyhow::Result<()
 mod tests {
     use super::*;
     use crate::gateway::command::Failure;
-    use crate::gateway::device::DeviceId;
+    use crate::gateway::model::DeviceId;
 
     fn command() -> SetPower {
         SetPower {
