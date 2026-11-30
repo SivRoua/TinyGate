@@ -21,7 +21,7 @@
 
 #### 2. 硬件系统设计
 - 核心主控: ESP32-C6 芯片，单芯片负责 Wi-Fi 6、BLE 5.3 以及 IEEE 802.15.4 (Zigbee 3.0) 射频时分共存。
-- 电源与 UPS: 18650 锂电池配合动态电源路径管理芯片，实现外接供电与电池无缝切换。配备主电源掉电中断检测 GPIO 与电池电压 ADC 采样。
+- ~~电源与 UPS: 18650 锂电池配合动态电源路径管理芯片，实现外接供电与电池无缝切换。配备主电源掉电中断检测 GPIO 与电池电压 ADC 采样。~~ 2026-11-19 改为超级电容掉电保持。
 - 本地存储: MicroSD 卡 (SPI 接口)，挂载 FATFS，用于持久化存储本地 rules.toml 规则文件、系统运行日志以及断网数据队列。
 - 人机交互: 
   - 0.96 寸 OLED 显示屏 (I2C 接口，SSD1306)，显示 IP 地址、网络状态、设备数量与联动事件流。
@@ -75,7 +75,7 @@
   - 链接与运行时：通过 `.cargo/config.toml` 配置 `ldproxy` 链接器与 `build-std = ["std", "panic_abort"]`。
 - **C 驱动组件下沉 (`components/c_drivers`)**:
   - 独立 ESP-IDF 标准组件结构，包含 `CMakeLists.txt`、`include/c_drivers.h` 与 `src/c_drivers.c`。
-  - 模块化暴露硬件接口：UPS 电源与电池 ADC/中断采样、OLED SSD1306 显示流、MicroSD 存储挂载、Zigbee 3.0 协调器与 BLE 接入能力。
+  - 模块化暴露硬件接口：~~UPS 电源与电池 ADC/中断采样~~ 掉电检测与供电保持控制、OLED SSD1306 显示流、MicroSD 存储挂载、Zigbee 3.0 协调器与 BLE 接入能力。
   - 在 `Cargo.toml` 中配置 `package.metadata.esp-idf-sys.extra_components` 联动 ESP-IDF 构建体系，由 Rust `src/c_drivers.rs` 统一提供类型安全封装。
 
 ### 2026-11-13 网关、云端与客户端通信契约
@@ -85,4 +85,6 @@
 - 硬件/C 负责设备协议映射，Rust 负责网关消息与执行语义，云端负责 API、权限与客户端；跨边界修改共同确认并同步更新契约与样例。
 - 首期通过两台 ESP32-S3 BLE 执行模拟器验证独立控制、实际反馈、超时和重复请求；当前扫描接口不能视为已完成 GATT 控制。
 
+### 2026-11-19 超级电容掉电保持
 
+载板 Type‑C 供电，首板使用一颗 SP-5R5-Z474VYA，给外电断开后的一小批写入留出时间。运行中分批同步，掉电后完成最后一小批数据并卸载 TF 卡，然后关机。保存窗口和可写数据量由首板测定。SuperMini 自带 USB‑C 留在外壳内部，用于开盖烧录。 [Rev A 电源与 PCB 设计](hardware/lceda/README.md#超级电容掉电保持)
