@@ -1,10 +1,9 @@
 # 无外设板上资源驱动（2026-11-14）
 
 > Wi-Fi 的显式凭据持久化、SoftAP，BLE GATT 和 GPIO8 RGB 已新增；
-> 请以 [通信与 RGB 联调说明](connectivity-and-rgb.md) 为当前接口依据。SD/UPS 继续搁置。
+> 请以 [通信与 RGB 联调说明](connectivity-and-rgb.md) 为当前接口依据。主线 TF 卡接口见 [TF 卡驱动](tf-card-driver.md)。电源方案为超级电容掉电保持。
 
-> 当前默认固件为双 C6 Zigbee 联调模式。运行本页的 Wi-Fi/BLE/OLED 演示请使用
-> `cargo run --no-default-features`；参见 [Zigbee 联调](zigbee-bringup.md)。
+> 本页的 Wi-Fi/BLE/OLED 示例面向 Demo 固件。网关主线的构建与接入方式见 [Zigbee 联调](zigbee-bringup.md)。
 
 > 2026-11-16：已接入外部 OLED（SDA20/SCL19），显示启动、扫描阶段与运行状态。
 > 下文保留最初无外设版本说明；当前实现与测试见 [OLED 驱动](oled-driver.md)。
@@ -21,13 +20,17 @@ components/
   tg_wifi/{include,src}/            C：Wi-Fi 扫描、STA 连接与状态
   tg_temperature/{include,src}/     C：片内温度
   tg_system/{include,src}/          C：芯片、复位原因、内存、运行时间
-  c_drivers/                       保留的旧外设占位实现，本例不初始化
+  tg_power/{include,src}/          C：超级电容保持接口，板级检测与采样待实现
 src/
-  ble.rs                           Rust：BLE 所有权与安全封装
-  ble_ad.rs                        Rust：广播名称解析
-  platform.rs                      Rust：Wi-Fi、温度、系统信息封装
-  main.rs                          Rust：运行演示与业务日志
+  drivers/radio/ble.rs             Rust：BLE 所有权与安全封装
+  drivers/radio/ble_ad.rs          Rust：广播名称解析
+  drivers/net/wifi.rs              Rust：Wi-Fi 封装
+  drivers/sys/{temperature,system}.rs Rust：温度与系统信息
+  app/board.rs                     Rust：板级装配与启动日志
+  main.rs                          Rust：运行时入口
 ```
+
+> 2026-11-21：Rust 目录已按产品能力重组，当前结构见 [架构文档](architecture.md)。
 
 你的主要交付是各组件的 C 头文件、实现与 CMakeLists.txt。
 Rust 成员消费这些接口，决定控制策略、重连、错误提示和数据上报。
@@ -79,7 +82,7 @@ Wi-Fi 状态是最新快照，中间事件可合并，不能作为逐条可靠�
 Rust 核心接入示例（在获取真实配置后调用，不要把实际密码提交到仓库）：
 
 ```rust,ignore
-let mut wifi = platform::Wifi::new()?;
+let mut wifi = drivers::net::Wifi::new()?;
 wifi.connect(ssid_from_config, password_from_config)?;
 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
 loop {
@@ -121,7 +124,7 @@ esp_reset_reason_t、微秒时钟转换的毫秒运行时间及内存统计。
 cargo clean -p esp-idf-sys
 cargo build
 cargo fmt --check
-rustc --test src/ble_ad.rs -o target/ble-ad-tests.exe
+rustc --test src/drivers/radio/ble_ad.rs -o target/ble-ad-tests.exe
 ./target/ble-ad-tests.exe
 # 接板并确认串口后烧录：
 cargo run
@@ -140,7 +143,7 @@ cargo run
 | BLE | 原扫描报告、名称、完成与丢弃统计仍可用 |
 
 尚未实现：LED、BOOT、Zigbee 接入、BLE GATT 控制、NVS 业务存储与 USB 命令终端。
-旧 c_drivers 的电池/SD 数据仍是占位值，主程序不调用它们。
+主线的 `tg_power` 提供电源保持接口，目前返回占位数据，板级检测与采样待实现。
 
 参考官方接口：
 - https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/network/esp_wifi.html
