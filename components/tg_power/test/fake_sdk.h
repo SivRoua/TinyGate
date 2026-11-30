@@ -8,6 +8,7 @@ enum {
     ESP_OK = 0,
     ESP_FAIL = -1,
     ESP_ERR_NO_MEM = 0x101,
+    ESP_ERR_INVALID_ARG = 0x102,
     ESP_ERR_INVALID_STATE = 0x103,
     ESP_ERR_NOT_SUPPORTED = 0x106,
 };
@@ -44,13 +45,16 @@ esp_err_t gpio_set_intr_type(int pin, int type);
 int gpio_get_level(int pin);
 int gpio_ll_get_level(gpio_dev_t *gpio, uint32_t pin);
 
-enum { ADC_UNIT_1 = 0, ADC_CHANNEL_6 = 6, ADC_ATTEN_DB_12 = 3, ADC_BITWIDTH_12 = 12 };
+typedef enum { ADC_UNIT_1 = 0, ADC_UNIT_2 } adc_unit_t;
+typedef enum { ADC_CHANNEL_4 = 4, ADC_CHANNEL_6 = 6 } adc_channel_t;
+enum { ADC_ATTEN_DB_12 = 3, ADC_BITWIDTH_12 = 12 };
 typedef struct fake_adc *adc_oneshot_unit_handle_t;
 typedef struct fake_calibration *adc_cali_handle_t;
 typedef struct { int unit_id; } adc_oneshot_unit_init_cfg_t;
 typedef struct { int atten; int bitwidth; } adc_oneshot_chan_cfg_t;
 typedef struct { int unit_id; int chan; int atten; int bitwidth; } adc_cali_curve_fitting_config_t;
 
+esp_err_t adc_oneshot_io_to_channel(int gpio, adc_unit_t *unit, adc_channel_t *channel);
 esp_err_t adc_oneshot_new_unit(const adc_oneshot_unit_init_cfg_t *config, adc_oneshot_unit_handle_t *out);
 esp_err_t adc_oneshot_config_channel(adc_oneshot_unit_handle_t adc, int channel, const adc_oneshot_chan_cfg_t *config);
 esp_err_t adc_cali_create_scheme_curve_fitting(const adc_cali_curve_fitting_config_t *config, adc_cali_handle_t *out);

@@ -26,7 +26,8 @@ build_test gpio
 "$build_dir/gpio" default
 "$build_dir/gpio" interrupt-retry
 
-build_test adc -DTG_POWER_DIVIDER_RATIO=2.0
+build_test adc -DTG_POWER_ADC_GPIO=4 -DTG_POWER_DIVIDER_RATIO=2.0
 "$build_dir/adc" calibrated
 "$build_dir/adc" fallback
+"$build_dir/adc" adc-gpio-mapping
 "$build_dir/adc" adc-retry
