@@ -1,19 +1,18 @@
-# GPIO9 按键驱动 (tg_button)
+# Board3 按键驱动 (tg_button)
 
-本文档定义 TinyGate Rev A 载板按键驱动规范、FreeRTOS 事件驱动化设计、双击状态机与 C 驱动开发实现指南，供 C 侧驱动开发、Rust 门面联调与后续维护参考。
+本文档定义 TinyGate Board3 载板按键驱动规范、FreeRTOS 事件驱动化设计、双击状态机与 C 驱动开发实现指南，供 C 侧驱动开发、Rust 门面联调与后续维护参考。
 
 ---
 
-## 1. 硬件接线与电气逻辑（基于 Rev A 载板）
+## 1. Board3 硬件接线与电气逻辑
 
-TinyGate Rev A 载板引出一颗物理轻触按键（丝印 `BOOT/USER`），用于网关的本地人机交互：
-
-| 信号名称 | ESP32-C6 引脚 | 模式 | 逻辑电平与工作说明 |
+| 信号名称 | ESP32-C6 引脚 | 模式 | 电平 |
 | :--- | :--- | :--- | :--- |
-| **USER_KEY** | **GPIO9** | GPIO 输入 (内部上拉) | 常开按键一端接 GPIO9，另一端接 GND。<br>• 松开时为 **高电平 (1)**<br>• 按下时为 **低电平 (0)**（低电平有效） |
+| **SW1** | **GPIO7 / HDR1-10** | 输入，载板外部 2.2 kΩ 上拉，内部上下拉禁用 | 松开为高，按下接地为低 |
 
-> **注意 (Strapping 引脚)**：  
-> GPIO9 也是 ESP32-C6 的 `BOOT` 引脚。芯片上电、复位及烧录结束自启时必须松开按键，避免误入下载模式。驱动在开机初始化时若检测到引脚处于按下状态，将强制抑制虚假事件，直到检测到稳定释放后才激活事件输出。
+`tg_button_init()` 默认初始化 GPIO7。旧版外接按键可通过 `tg_button_init_with_config()` 显式选择 GPIO9，驱动保留该引脚的内部上拉。GPIO9 同时用于 BOOT，旧板上电或复位时应松开该键。GPIO7 与外部 JTAG 的 MTDO 复用，Board3 侧按键占用该引脚时应使用 USB Serial/JTAG。 [ESP32-C6 数据手册](https://documentation.espressif.com/esp32-c6_datasheet_en.pdf)
+
+驱动启动时若检测到按键已经按住，会抑制事件，直到采样确认一次稳定释放。
 
 ---
 
@@ -76,7 +75,7 @@ extern "C" {
 
 /* 【保持原有结构体尺寸不变 (12 字节)】绝不扩充字段 */
 typedef struct {
-    int32_t gpio;           /* 默认 GPIO_NUM_9 */
+    int32_t gpio;           /* Board3 默认 GPIO7；旧板可显式传入 GPIO9 */
     uint32_t debounce_ms;   /* 滤波消抖时间，默认 30ms (范围: 10..200ms) */
     uint32_t long_press_ms; /* 长按判定阈值，默认 1000ms (范围: >=debounce_ms 且 <=60000ms) */
 } tg_button_config_t;
@@ -90,7 +89,7 @@ typedef struct {
 typedef struct {
     uint8_t kind;             /* TG_BUTTON_* */
     uint64_t timestamp_ms;    /* 单调递增运行时间 (毫秒)，非系统时钟 */
-    uint32_t held_ms;         /* 发生事件时累计的按住时长 (毫秒) */
+    uint32_t held_ms;         /* 按住时长，DOUBLE 使用第二次按压的时长 */
 } tg_button_event_t;
 
 typedef struct {
@@ -106,7 +105,7 @@ esp_err_t tg_button_init_with_config(const tg_button_config_t *config);
 /* 【新增扩展初始化接口】支持显式传入双击配置 */
 esp_err_t tg_button_init_v2(const tg_button_config_v2_t *config);
 
-/* 【新增动态控制接口】在运行时配置/启用/禁用双击检测 (传入 0 即关闭双击恢复传统模式) */
+/* 在下一次采样应用新窗口。0 恢复传统模式。已排队事件按原顺序交付。 */
 esp_err_t tg_button_set_double_click(uint32_t double_click_ms);
 
 /* 状态读取与销毁 */
@@ -149,18 +148,14 @@ esp_err_t tg_button_wait_event(tg_button_event_t *event, uint32_t timeout_ms);
 ### 4.1 采样任务与阻塞超时实现 (`src/tg_button.c`)
 - **任务架构**：FreeRTOS 独立采样任务（优先级 3，栈 2048 字节），以 `10ms` 周期轮询采样 GPIO 电平。
 - **内部变量**：静态保存 `static uint32_t s_double_click_ms = 0;`。
-- **阻塞等待实现**：
+- **阻塞等待实现**：等待和轮询消费同一个 FIFO。所有公共 API 由同一任务串行调用，等待期间由所有者持有驱动，禁止并发销毁队列。有限超时向上取整为 tick，并与 `portMAX_DELAY` 区分。
   ```c
   esp_err_t tg_button_wait_event(tg_button_event_t *event, uint32_t timeout_ms)
   {
       if (!event) return ESP_ERR_INVALID_ARG;
       if (!s_events) return ESP_ERR_INVALID_STATE;
 
-      TickType_t ticks = (timeout_ms == UINT32_MAX) 
-                         ? portMAX_DELAY 
-                         : pdMS_TO_TICKS(timeout_ms);
-
-      BaseType_t ret = xQueueReceive(s_events, event, ticks);
+      BaseType_t ret = xQueueReceive(s_events, event, wait_ticks(timeout_ms));
       if (ret == pdTRUE) {
           return ESP_OK;
       }
@@ -188,9 +183,11 @@ typedef struct {
     uint32_t long_ms;
     /* 双击扩展字段 */
     uint32_t double_click_ms;       /* 0 表示禁用 */
-    bool waiting_second_click;      /* 是否处于等待第二次按下状态 */
+    bool waiting_second_click;    /* 已暂存一次短按 */
+    bool second_pressed;          /* 第二次有效按压在窗口内开始 */
     uint64_t first_release_since;   /* 第一次短按释放的时间戳 */
-    uint32_t first_held_ms;         /* 第一次短按的按住时长 */
+    uint32_t first_held_ms;        /* 第一次短按的按住时长 */
+    uint32_t short_held_ms;        /* 可与当前按压时长不同 */
 } tg_button_state_t;
 ```
 
@@ -200,7 +197,8 @@ typedef struct {
 2. **当 `double_click_ms > 0` 时（启用双击模式）**：
    - 第一次短按释放确认时：仅发出 `TG_BTN_EDGE_RELEASE`，不发 `TG_BTN_SHORT`，进入 `waiting_second_click = true`。
    - 若在 `now - first_release_since <= double_click_ms` 内检测到第二次按下且在长按前释放，则发射 `TG_BTN_DOUBLE | TG_BTN_EDGE_RELEASE`，重置等待态。
-   - 若 `now - first_release_since > double_click_ms` 仍未检测到第二次按下，则发射迟滞确认的 `TG_BTN_SHORT`，重置等待态。
+   - 若 `now - first_release_since > double_click_ms` 仍未确认第二次按下，则发射迟滞确认的 `TG_BTN_SHORT`，重置等待态。
+   - 如第二次按压达到长按阈值，先确认第一次 `SHORT`，第二次只发 `LONG` 和释放边沿。修改双击窗口时，采样任务将暂存的第一次按压结算为 `SHORT`，再按新模式处理后续输入。
 
 ---
 
@@ -216,14 +214,15 @@ gcc -std=c11 -Wall -Wextra -Werror -Icomponents/tg_button/src tests/button_state
 1. **默认模式回归（重要）**：设置 `double_click_ms = 0`，验证原有短按不带迟滞立即输出 `SHORT`，且绝不产生 `DOUBLE`（与既有 4 个单测完全对齐）。
 2. **双击命中用例**：设置 `double_click_ms = 300`，在 200ms 内连续两次短按，验证发射 `DOUBLE` 且不输出 `SHORT`。
 3. **双击超时退化用例**：设置 `double_click_ms = 300`，单次短按后等待 350ms，验证迟滞输出 `SHORT`。
-4. **长按排他性用例**：验证长按逻辑不受双击状态机干扰。
+4. **长按排他性用例**：验证第二次按压成为长按时，第一次短按仍会交付。
+5. **边界和切换用例**：验证消抖确认刚好落在期限、超时和新边沿同次采样、运行时关闭双击。
 
 ### 5.2 交叉编译与 Rust 运行时安全验证
 在 Linux 交叉编译机（`192.168.5.11`）执行：
 ```bash
 cargo check --target riscv32imac-esp-espidf
 ```
-并且在默认固件启动运行时，验证无论如何点击按键，现有的 `Button::poll()` 均能平稳消费事件，绝不会触发 `Unknown button event` 的 panic 报错。
+上板后，用默认固件验证 SW1，以及现有 `Button::poll()` 对长按、短按和快速连按的消费。当前 Rust 启动日志仍写 GPIO9，实际采样脚由 C 侧默认配置决定。Rust 日志及双击消费由 Rust 侧独立适配。
 
 ---
 
