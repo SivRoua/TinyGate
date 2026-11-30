@@ -31,7 +31,9 @@ VBUS_5V (5V) ──┬──> [ D1 肖特基 ] ──> SYS_RAW ──> [ TPS6102
 | :--- | :--- | :--- | :--- |
 | **MAINS_DET** | **GPIO14** | GPIO 输入 (中断) | **外电检测**。外部 NMOS (2N7002) 反相：<br>• 外电正常 ($VBUS \approx 5V$)：NMOS 导通，Drain 端拉低 $\to$ **低电平 (0)**<br>• 外电丢失 ($VBUS \approx 0V$)：NMOS 截止，10k 上拉电阻生效 $\to$ **高电平 (1)** |
 | **PWR_HOLD** | **GPIO18** | GPIO 推挽输出 | **升压供电保持**。硬件经 BAT54C 线或控制 TPS61023 EN：<br>• 开机初始化后必须立即拉高为 **高电平 (1)**，确保即使拔掉外电，电容放电回路仍维持升压输出。<br>• 紧急刷盘完成准备关机时，拉低为 **低电平 (0)**，切断供电。 |
-| **CAP_SENSE** | **GPIO6** | ADC1_CH5 | **电容端电压采样**。采样超级电容当前端电压 $V_{CAP}$。量程配置衰减 `ADC_ATTEN_DB_12`，结合曲线校准输出真实电压值。 |
+| **CAP_SENSE** | **GPIO6** | ADC1_CH6 | **可选电容端电压采样**。经载板分压后接入 GPIO6，使用 `ADC_ATTEN_DB_12` 和 ADC 曲线校准。 |
+
+GPIO6 对应 ADC1_CH6，GPIO5 对应 ADC1_CH5。ESP32-C6 在 12 dB 衰减下的校准有效测量范围为 0–3.3 V。VCAP 电容额定 5.5 V，接入 GPIO6 前必须完成板级分压验证，确保整个工作范围和容差下都在允许电压内。ADC 衰减不会保护引脚免受过压。默认固件保留 GPIO6，供电检测和保持输出可以独立使用。 [Espressif ESP32-C6 数据手册](https://documentation.espressif.com/esp32-c6_datasheet_en.pdf)
 
 ---
 
@@ -44,6 +46,7 @@ VBUS_5V (5V) ──┬──> [ D1 肖特基 ] ──> SYS_RAW ──> [ TPS6102
   - `components/tg_power/include/tg_power.h`
   - `components/tg_power/src/tg_power.c`
   - `docs/power-driver.md`
+  - `components/tg_power/test/` 下的 C 驱动宿主测试
 - **严禁修改的范围**：
   - **严禁修改 `src/**` 下的任何 Rust 代码**（Rust 门面 `src/drivers/board/power.rs` 与掉电编排 `src/gateway/power.rs` 归属队友 @kanaDE）。
   - **交付原则**：纯净 C 提交，不夹带临时 Rust 联调代码。
@@ -68,7 +71,7 @@ extern "C" {
  * @brief 初始化超级电容掉电保持与电源监测驱动
  * - 配置 GPIO14 掉电检测双边沿中断与初始电平读取
  * - 配置 GPIO18 为推挽输出并默认拉高 (使能 TPS61023 供电保持)
- * - 配置 ADC1_CH5 (GPIO6) 单次采样与曲线校准句柄
+ * - 分压比已配置时，初始化 ADC1_CH6 (GPIO6) 单次采样与曲线校准
  *
  * @return esp_err_t ESP_OK 表示成功，其它表示初始化失败
  */
@@ -83,7 +86,7 @@ bool tg_power_mains_lost(void);
 
 /**
  * @brief 读取超级电容当前端电压 (单位: 伏特 V)
- * @return float 测量电压，若 ADC 未就绪返回负值或 0.0f
+ * @return float 测量电压，未启用、采样失败或输入饱和时返回负值
  */
 float tg_power_rail_voltage(void);
 
@@ -95,7 +98,7 @@ esp_err_t tg_power_hold(bool hold);
 
 /**
  * @brief 紧急关闭系统电源
- * 释放 GPIO18，在拔掉外电时彻底切断超级电容对系统的升压供电
+ * 释放 GPIO18。外电存在时，硬件线或回路仍可维持升压供电
  */
 void tg_power_shutdown(void);
 
@@ -114,51 +117,43 @@ void tg_power_shutdown(void);
 idf_component_register(
     SRCS "src/tg_power.c"
     INCLUDE_DIRS "include"
-    REQUIRES esp_common driver esp_adc esp_hw_support freertos log
+    REQUIRES esp_common esp_driver_gpio esp_adc esp_hw_support freertos log
+    PRIV_REQUIRES esp_hal_gpio
 )
 ```
 
 ### 4.2 关键实现逻辑
 
-1. **外电掉电检测 (GPIO14)**：
-   - 内部维护静态原子状态：`static volatile bool s_mains_lost = false;`
-   - 中断服务函数必须带有 `IRAM_ATTR` 修饰，在 ISR 中读取当前 GPIO14 电平更新状态：
-     ```c
-     static void IRAM_ATTR tg_power_gpio_isr_handler(void* arg) {
-         int level = gpio_get_level(GPIO_NUM_14);
-         s_mains_lost = (level == 1);
-     }
-     ```
-   - 在 `tg_power_init()` 中安装 GPIO 中断服务 `gpio_install_isr_service(0)`，并捕获 `ESP_ERR_INVALID_STATE`（允许其他驱动先行安装 ISR 服务）。
-   - 初始化结束前，先主动执行一次 `gpio_get_level(GPIO_NUM_14)` 确立上电初始状态。
+1. **外电掉电检测 (GPIO14)**
+   复用共享 GPIO ISR 服务，允许其他组件先安装。驱动先注册 GPIO14 的处理函数，再启用双边沿。初始采样和 ISR 更新使用同一临界区。ISR 位于 IRAM，通过 GPIO HAL 内联读取电平，在其他组件以 IRAM 模式安装中断服务时也可运行。
 
-2. **供电保持 (GPIO18)**：
-   - 配置为推挽输出（`GPIO_MODE_OUTPUT`），禁用上下拉。
-   - `tg_power_init()` 成功时立即执行 `gpio_set_level(GPIO_NUM_18, 1)`。
-   - `tg_power_shutdown()` 执行 `gpio_set_level(GPIO_NUM_18, 0)`。
+2. **供电保持 (GPIO18)**
+   初始化先把 GPIO18 的输出锁存值设为高，再配置为无上下拉的推挽输出。之后即使检测或 ADC 初始化失败，保持输出仍为高，调用方可重试。重复初始化不会重新拉高已主动释放的保持引脚。关机调用释放 GPIO18，业务刷盘和卸载由 Rust 侧完成。
 
-3. **ADC 电压采样 (GPIO6 / ADC1_CH5)**：
-   - 使用 ESP-IDF v6.1 最新的 `esp_adc/adc_oneshot.h`：
-     - Unit: `ADC_UNIT_1`
-     - Channel: `ADC_CHANNEL_5`
-     - Attenuation: `ADC_ATTEN_DB_12` (支持最高约 3.1V 满量程)
-   - 校准方案：优先尝试 `adc_cali_create_scheme_curve_fitting()`，若芯片 eFuse 未烧录曲线则回退至原始线性换算。
-   - 分压比宏定义：
-     ```c
-     #define TG_POWER_DIVIDER_RATIO (1.0f) // 若载板存在硬件分压需按实际比值修正
-     ```
-   - 转换公式：读取毫伏值 $V_{mV}$ 后，换算为伏特：$V_{rail} = \frac{V_{mV}}{1000.0f} \times TG\_POWER\_DIVIDER\_RATIO$。
+3. **ADC 电压采样 (GPIO6 / ADC1_CH6)**
+   板上分压已核实时，用构建变量 `TG_POWER_DIVIDER_RATIO` 指定 `VCAP / GPIO6` 的实测比例。空值关闭采样。CMake 仅接受能把 5.5 V 降到 3.3 V 以下的数字比值，实际硬件仍需留出电阻容差裕量。启用后使用 12 位 ADC1 单次采样和 12 dB 衰减。优先使用 eFuse 曲线。只有 SDK 返回曲线校准不可用时才退回按 3.3 V 满量程计算的近似线性值。结果以毫伏换算为伏特并乘以分压比。
 
 ---
 
 ## 5. 验证与交付流程
 
 ### 5.1 编译检查（无侵入式验证）
-在 Linux 交叉编译机 (`192.168.5.11`) 执行：
+在 Linux 交叉编译机 (`192.168.5.11`) 通过仓库的 ESP-IDF 目标验证 CMake、Rust 绑定与完整固件链接。
+
 ```bash
-cargo check --target riscv32imac-unknown-none-elf
+sh components/tg_power/test/run-host-tests.sh
+cargo clean -p esp-idf-sys
+cargo build --locked --target riscv32imac-esp-espidf
 ```
-确保 C 驱动改动在 ESP-IDF CMake 与 Rust `esp-idf-sys` 绑定阶段一次编译通过，无符号丢失。
+
+改变分压配置前，重新生成 ESP-IDF 的 CMake 缓存。以下命令以 2:1 分压为编译示例，上板时使用载板实际验证的比值。
+
+```bash
+cargo clean -p esp-idf-sys
+TG_POWER_DIVIDER_RATIO=2.0 cargo build --locked --target riscv32imac-esp-espidf
+```
+
+宿主测试模拟 GPIO14 双边沿、GPIO18 保持、初始化重试、ADC 校准与线性回退。设备验收需测量 GPIO6 输入与换算值，并记录断开、恢复外电和释放保持三个阶段的电平。
 
 ### 5.2 Git 提交与 PR 规范
 - **分支名**：`fix/c-power-supercap`
@@ -168,7 +163,7 @@ cargo check --target riscv32imac-unknown-none-elf
 
   - Add GPIO14 rising/falling edge ISR to detect external power loss
   - Assert GPIO18 high on startup to maintain boost circuit power hold
-  - Implement ADC1_CH5 (GPIO6) oneshot voltage sampling for supercapacitor
+  - Implement ADC1_CH6 (GPIO6) oneshot voltage sampling for supercapacitor
   - Keep C ABI compatible with Rust board power facade
   ```
 - **PR 交付**：提交 PR 合入 `main`，并在 PR 中说明 C 侧已就绪，提醒 Rust 侧 @kanaDE 可以在上层编写掉电刷盘业务逻辑。
