@@ -63,7 +63,9 @@ impl Journal {
         local_deadline: Option<Instant>,
     ) -> Result<(), SubmitError> {
         if let Some(index) = self.find(&command.command_id) {
-            let entry = self.entries[index].as_ref().unwrap();
+            let Some(entry) = self.entries[index].as_ref() else {
+                return Err(SubmitError::StorageUnavailable);
+            };
             if entry.stored.command != command {
                 return Err(SubmitError::Conflict);
             }
@@ -136,7 +138,10 @@ impl Journal {
 
     pub fn acknowledge(&mut self, result: &ResultEvent) -> anyhow::Result<()> {
         if let Some(index) = self.find(&result.command.command_id) {
-            let mut stored = self.entries[index].as_ref().unwrap().stored.clone();
+            let Some(entry) = self.entries[index].as_ref() else {
+                return Ok(());
+            };
+            let mut stored = entry.stored.clone();
             if stored.command == result.command
                 && stored.outcome == Some(result.outcome)
                 && !stored.delivered
@@ -152,7 +157,10 @@ impl Journal {
         let index = self
             .find(id)
             .ok_or_else(|| anyhow::anyhow!("unknown command result"))?;
-        let mut stored = self.entries[index].as_ref().unwrap().stored.clone();
+        let Some(entry) = self.entries[index].as_ref() else {
+            anyhow::bail!("command journal entry disappeared");
+        };
+        let mut stored = entry.stored.clone();
         if stored.outcome == Some(outcome) || stored.outcome.is_some_and(Outcome::terminal) {
             return Ok(());
         }
@@ -171,7 +179,10 @@ impl Journal {
 
     fn write(&mut self, index: usize, stored: Stored) -> anyhow::Result<()> {
         persist(&self.nvs, index, &stored)?;
-        self.entries[index].as_mut().unwrap().stored = stored;
+        let Some(entry) = self.entries[index].as_mut() else {
+            anyhow::bail!("command journal entry disappeared");
+        };
+        entry.stored = stored;
         Ok(())
     }
 }

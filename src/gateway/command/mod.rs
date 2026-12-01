@@ -13,9 +13,17 @@ use crate::gateway::model::DeviceId;
 use embassy_time::{Duration, Instant};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use journal::Journal;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 static JOURNAL: OnceLock<Mutex<Journal>> = OnceLock::new();
+
+/// Firmware panics abort, so poisoning only matters to host tests; recovering
+/// the guard keeps a failed test from cascading into unrelated tests.
+fn journal() -> Option<MutexGuard<'static, Journal>> {
+    JOURNAL
+        .get()
+        .map(|journal| journal.lock().unwrap_or_else(|poison| poison.into_inner()))
+}
 
 pub(crate) fn init(partition: EspDefaultNvsPartition) -> anyhow::Result<()> {
     let journal = Journal::open(partition)?;
@@ -51,23 +59,21 @@ fn enqueue(command: SetPower, local_deadline: Option<Instant>) -> Result<(), Sub
     {
         return Err(SubmitError::Invalid);
     }
-    let journal = JOURNAL.get().ok_or(SubmitError::StorageUnavailable)?;
-    journal.lock().unwrap().enqueue(command, local_deadline)
+    journal()
+        .ok_or(SubmitError::StorageUnavailable)?
+        .enqueue(command, local_deadline)
 }
 
 /// Undelivered outcomes survive restart. A later terminal outcome can replace Accepted.
 pub fn pending_results() -> Vec<ResultEvent> {
-    JOURNAL.get().map_or_else(Vec::new, |journal| {
-        journal.lock().unwrap().pending_results()
-    })
+    journal().map_or_else(Vec::new, |journal| journal.pending_results())
 }
 
 /// Call only after delivery. If the outcome changed in the meantime, it stays pending.
 pub fn acknowledge(result: &ResultEvent) -> anyhow::Result<()> {
-    let journal = JOURNAL
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("command journal unavailable"))?;
-    journal.lock().unwrap().acknowledge(result)
+    journal()
+        .ok_or_else(|| anyhow::anyhow!("command journal unavailable"))?
+        .acknowledge(result)
 }
 
 /// Production adapter for [`Store`]. The journal stays behind its own mutex so
@@ -76,15 +82,12 @@ pub struct GlobalStore;
 
 impl Store for GlobalStore {
     fn next(&mut self, recovery: bool) -> Option<Work> {
-        JOURNAL.get()?.lock().unwrap().next_work(recovery)
+        journal()?.next_work(recovery)
     }
 
     fn record(&mut self, command_id: &str, outcome: Outcome) -> anyhow::Result<()> {
-        JOURNAL
-            .get()
+        journal()
             .ok_or_else(|| anyhow::anyhow!("command journal unavailable"))?
-            .lock()
-            .unwrap()
             .record(command_id, outcome)
     }
 }

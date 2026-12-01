@@ -38,10 +38,10 @@ impl Rgb {
 
 impl Drop for Rgb {
     fn drop(&mut self) {
-        if self.lease.is_active() {
-            if let Err(err) = self.shutdown() {
-                log::error!("{err:#}");
-            }
+        if self.lease.is_active()
+            && let Err(err) = self.shutdown()
+        {
+            log::error!("{err:#}");
         }
     }
 }

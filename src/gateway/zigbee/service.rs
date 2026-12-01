@@ -19,9 +19,12 @@ const DISCOVERY_RETRY: Duration = Duration::from_secs(5);
 const RESOLVE_TRIES: u8 = 3;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(4);
 const RECOVERY_GRACE: Duration = Duration::from_secs(45);
+const RESULT_RETRY_LIMIT: u8 = 30;
 const JOIN_WINDOW: u8 = 60;
 const JOIN_RETRY: Duration = Duration::from_secs(1);
+const JOIN_ATTEMPTS: u8 = 5;
 const MAX_PEERS: usize = 16;
+const MAX_ENDPOINTS_PER_PEER: usize = 16;
 pub(super) const EVENTS_PER_TICK: usize = 16;
 
 const PROFILE_HA: u16 = 0x0104;
@@ -70,6 +73,10 @@ impl Peer {
     }
 
     fn add_endpoint(&mut self, target: Target, now: Instant) {
+        if self.endpoints.len() >= MAX_ENDPOINTS_PER_PEER {
+            warn!("Zigbee endpoint table full; ignoring {target:?}");
+            return;
+        }
         if supported(target.cluster) && self.endpoint_mut(target).is_none() {
             self.endpoints.push(Endpoint {
                 target,
@@ -93,16 +100,16 @@ impl Peer {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Op {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Op {
     Send(bool),
     Read(u16),
     Configure(u16),
     Bind,
 }
 
-#[derive(Clone, Copy)]
-enum Receipt {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Receipt {
     Sent,
     Attribute(Attribute),
     Configured,
@@ -111,7 +118,7 @@ enum Receipt {
     Failed,
 }
 
-struct Pending {
+pub(crate) struct Pending {
     id: u32,
     target: Target,
     ieee: [u8; 8],
@@ -122,7 +129,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn new(id: u32, target: Target, ieee: [u8; 8], op: Op, deadline: Instant) -> Self {
+    pub(crate) fn new(id: u32, target: Target, ieee: [u8; 8], op: Op, deadline: Instant) -> Self {
         Self {
             id,
             target,
@@ -134,7 +141,7 @@ impl Pending {
         }
     }
 
-    fn feed(&mut self, event: Event) -> Option<Receipt> {
+    pub(crate) fn feed(&mut self, event: Event) -> Option<Receipt> {
         if let Event::Transmitted {
             target,
             request_id,
@@ -288,6 +295,7 @@ pub struct Service<S: Store> {
     pub(crate) store: S,
     ready: bool,
     join_opened: bool,
+    join_attempts: u8,
     join_retry: Instant,
     dropped: u32,
     pub(crate) peers: HashMap<DeviceId, Peer>,
@@ -297,6 +305,7 @@ pub struct Service<S: Store> {
     pub(crate) setup: Option<SetupJob>,
     completion: Option<(String, Outcome)>,
     retry_at: Instant,
+    result_retries: u8,
     recovery_until: Instant,
     probe_at: Instant,
 }
@@ -308,6 +317,7 @@ impl<S: Store> Service<S> {
             store,
             ready: false,
             join_opened: false,
+            join_attempts: 0,
             join_retry: now,
             dropped: 0,
             peers: HashMap::new(),
@@ -317,6 +327,7 @@ impl<S: Store> Service<S> {
             setup: None,
             completion: None,
             retry_at: now,
+            result_retries: 0,
             recovery_until: now + RECOVERY_GRACE,
             probe_at: now,
         }
@@ -347,12 +358,20 @@ impl<S: Store> Service<S> {
             self.unresolved(status.last_peer);
         }
         let now = Instant::now();
-        if self.ready && !self.join_opened && now >= self.join_retry {
+        if self.ready
+            && !self.join_opened
+            && self.join_attempts < JOIN_ATTEMPTS
+            && now >= self.join_retry
+        {
             match radio.permit_join(JOIN_WINDOW) {
                 Ok(()) => self.join_opened = true,
                 Err(err) => {
+                    self.join_attempts += 1;
                     self.join_retry = now + JOIN_RETRY;
-                    warn!("Zigbee join window: {err:#}");
+                    warn!(
+                        "Zigbee join window attempt {}/{}: {err:#}",
+                        self.join_attempts, JOIN_ATTEMPTS
+                    );
                 }
             }
         }
@@ -387,11 +406,9 @@ impl<S: Store> Service<S> {
             Event::Endpoint(source) if source.profile == PROFILE_HA => {
                 if let Some(device) =
                     self.observe(source.target.address, source.ieee, now, Sighting::Traffic)
+                    && let Some(peer) = self.peers.get_mut(&device)
                 {
-                    self.peers
-                        .get_mut(&device)
-                        .unwrap()
-                        .add_endpoint(source.target, now);
+                    peer.add_endpoint(source.target, now);
                 }
             }
             Event::Attribute(attribute) => {
@@ -416,16 +433,14 @@ impl<S: Store> Service<S> {
             }
             Event::Leave { address, ieee } => {
                 if let Some(device) = DeviceId::from_ieee(ieee).or_else(|| self.device_at(address))
-                {
-                    if let Some(peer) = self
+                    && let Some(peer) = self
                         .peers
                         .get_mut(&device)
                         .filter(|peer| peer.address == address)
-                    {
-                        mark_offline(device, peer);
-                        peer.address = 0xffff;
-                        peer.endpoints.clear();
-                    }
+                {
+                    mark_offline(device, peer);
+                    peer.address = 0xffff;
+                    peer.endpoints.clear();
                 }
             }
             Event::Error { address, status } => warn!("Zigbee error at {address:#06x}: {status}"),
@@ -452,12 +467,11 @@ impl<S: Store> Service<S> {
         if let Some(previous) = self
             .device_at(address)
             .filter(|previous| *previous != device)
+            && let Some(peer) = self.peers.get_mut(&previous)
         {
-            if let Some(peer) = self.peers.get_mut(&previous) {
-                mark_offline(previous, peer);
-                peer.address = 0xffff;
-                peer.endpoints.clear();
-            }
+            mark_offline(previous, peer);
+            peer.address = 0xffff;
+            peer.endpoints.clear();
         }
         if let Some(peer) = self.peers.get_mut(&device) {
             if peer.address != address {
@@ -481,7 +495,7 @@ impl<S: Store> Service<S> {
             self.peers.insert(device, Peer::new(address, now));
         }
         self.unresolved.remove(&address);
-        let peer = self.peers.get_mut(&device).unwrap();
+        let peer = self.peers.get_mut(&device)?;
         let live = !matches!(sighting, Sighting::Resolved);
         if live && !peer.online {
             peer.online = true;
@@ -551,12 +565,24 @@ impl<S: Store> Service<S> {
                 self.finish_command(outcome);
             }
         }
-        if let Some((id, outcome)) = &self.completion {
-            if now >= self.retry_at {
-                match self.store.record(id, *outcome) {
-                    Ok(()) => self.completion = None,
-                    Err(err) => {
-                        self.retry_at = now + Duration::from_secs(1);
+        if let Some((id, outcome)) = &self.completion
+            && now >= self.retry_at
+            && self.result_retries <= RESULT_RETRY_LIMIT
+        {
+            match self.store.record(id, *outcome) {
+                Ok(()) => {
+                    self.completion = None;
+                    self.result_retries = 0;
+                }
+                Err(err) => {
+                    self.result_retries = self.result_retries.saturating_add(1);
+                    self.retry_at = now + Duration::from_secs(1);
+                    if self.result_retries > RESULT_RETRY_LIMIT {
+                        warn!(
+                            "Giving up persisting command result after {} attempts: {err:#}",
+                            RESULT_RETRY_LIMIT
+                        );
+                    } else {
                         warn!("Could not persist command result: {err:#}");
                     }
                 }
@@ -724,10 +750,10 @@ impl<S: Store> Service<S> {
         }
         if target_missing && now >= self.probe_at {
             self.probe_at = now + DISCOVERY_RETRY;
-            if let Some(radio) = radio {
-                if let Ok(address) = radio.address_for(work.command.device.ieee()) {
-                    self.observe(address, work.command.device.ieee(), now, Sighting::Resolved);
-                }
+            if let Some(radio) = radio
+                && let Ok(address) = radio.address_for(work.command.device.ieee())
+            {
+                self.observe(address, work.command.device.ieee(), now, Sighting::Resolved);
             }
         }
     }
@@ -829,17 +855,16 @@ impl<S: Store> Service<S> {
             self.finish_command(outcome);
             return;
         }
-        if let Some(command) = &mut self.command {
-            if command.stage == Stage::Send
-                && command.pending.is_none()
-                && !command.route_woken
-                && matches!(event, Event::Identity { address, ieee, status: 0 }
+        if let Some(command) = &mut self.command
+            && command.stage == Stage::Send
+            && command.pending.is_none()
+            && !command.route_woken
+            && matches!(event, Event::Identity { address, ieee, status: 0 }
                     if address == command.target.address
                         && ieee == command.work.command.device.ieee())
-            {
-                command.next_try = now;
-                command.route_woken = true;
-            }
+        {
+            command.next_try = now;
+            command.route_woken = true;
         }
         let reply = self
             .command
@@ -880,12 +905,14 @@ impl<S: Store> Service<S> {
         if let Some(command) = self.command.take() {
             self.completion = Some((command.work.command.command_id, outcome));
             self.retry_at = Instant::now();
+            self.result_retries = 0;
         }
     }
 
     fn complete(&mut self, id: String, outcome: Outcome, now: Instant) {
         self.completion = Some((id, outcome));
         self.retry_at = now;
+        self.result_retries = 0;
     }
 
     pub(crate) fn maintain(&mut self, radio: &mut dyn Radio, now: Instant) {
@@ -1038,7 +1065,7 @@ fn is_peer(address: u16) -> bool {
     (1..0xfff8).contains(&address)
 }
 
-fn decode(attribute: &Attribute) -> Option<(Property, Value)> {
+pub(crate) fn decode(attribute: &Attribute) -> Option<(Property, Value)> {
     if attribute.id != ATTRIBUTE_VALUE
         || attribute.status != 0
         || attribute.source.profile != PROFILE_HA

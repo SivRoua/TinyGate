@@ -102,13 +102,13 @@ C 事件队列 ──> Zigbee 服务 ──> GatewayEvent ──┬─> UI 最�
 
 ## 产品里程碑与落点
 
-| 里程碑 | 能力 | 代码落点 |
-| --- | --- | --- |
-| M1（已完成） | Zigbee 接入观察、身份、UI 状态页 | `gateway/zigbee/`、`gateway/identity.rs`、`ui/` |
-| M2 | Zigbee 本地 `set_power`、回读确认、命令去重与结果交付 | `gateway/command/`、`gateway/zigbee/` |
-| M3 | Wi-Fi + MQTT 上云：events/status/commands/results、心跳、断网补传 | `gateway/uplink/`、`drivers/net/wifi.rs`（届时新增） |
-| M4 | SD 上的 `rules.toml` 本地 TCA、离线队列持久化 | `gateway/rules/`、`gateway/storage/`、`drivers/board/sdcard.rs`（届时新增） |
-| M5 | BLE 执行设备接入与 GATT 控制 | `gateway/ble.rs`、`drivers/radio/ble.rs`（届时新增） |
-| 贯穿 | 掉电保持：mains-loss 检测 + 快速保存窗口、按键交互、配网 | `gateway/power.rs`、`ui/`、`drivers/board/power.rs`（届时新增） |
+| 里程碑 | 能力 | 代码落点 | 状态 |
+| --- | --- | --- | --- |
+| M1 | Zigbee 接入观察、身份、UI 状态页 | `gateway/zigbee/`、`gateway/identity.rs`、`ui/` | Implemented；Host Tested；Hardware Verified 待上板 |
+| M2 | Zigbee 本地 `set_power`、回读确认、命令去重与结果交付 | `gateway/command/`、`gateway/zigbee/` | Implemented；Host Tested；Hardware Verified 待上板 |
+| M3 | Wi-Fi + MQTT 上云：events/status/commands/results、心跳、断网补传 | `gateway/uplink/`、`drivers/net/wifi.rs`（届时新增） | Planned |
+| M4 | SD 上的 `rules.toml` 本地 TCA、离线队列持久化 | `gateway/rules/`、`gateway/storage/`、`drivers/board/sdcard.rs`（届时新增） | Planned |
+| M5 | BLE 执行设备接入与 GATT 控制 | `gateway/ble.rs`、`drivers/radio/ble.rs`（届时新增） | Planned |
+| 贯穿 | 掉电保持：mains-loss 检测 + 快速保存窗口、按键交互、配网 | `gateway/power.rs`、`ui/`、`drivers/board/power.rs`（届时新增） | Planned |
 
 未落地的能力只在文档中占位，不在 `src/` 里建空模块；实现时按上表落点新增目录。
