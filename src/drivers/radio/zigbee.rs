@@ -4,21 +4,14 @@ use anyhow::{Result, bail};
 use esp_idf_svc::sys;
 use std::sync::atomic::AtomicBool;
 
-pub use super::zigbee_event::{Attribute, Event, OnOffError, Payload, Reporting, Source, Target};
+pub use super::zigbee_event::{
+    Attribute, Event, OnOffError, Payload, Radio, Reporting, Source, Status, Target,
+};
 
 static OWNED: AtomicBool = AtomicBool::new(false);
 
 pub struct Coordinator {
     _lease: Lease,
-}
-
-#[derive(Clone, Copy)]
-pub struct Status {
-    pub ready: bool,
-    pub channel: u8,
-    pub pan_id: u16,
-    pub last_peer: u16,
-    pub dropped_events: u32,
 }
 
 impl Coordinator {
@@ -30,8 +23,10 @@ impl Coordinator {
         }
         Ok(Self { _lease: lease })
     }
+}
 
-    pub fn status(&self) -> Result<Status> {
+impl Radio for Coordinator {
+    fn status(&mut self) -> Result<Status> {
         let mut raw = unsafe { std::mem::zeroed() };
         check(
             unsafe { sys::tg_zigbee_get_status(&mut raw) },
@@ -43,10 +38,11 @@ impl Coordinator {
             pan_id: raw.pan_id,
             last_peer: raw.peer_address,
             dropped_events: raw.dropped_events,
+            join_open: raw.join_open,
         })
     }
 
-    pub fn poll(&mut self) -> Result<Option<Event>> {
+    fn poll(&mut self) -> Result<Option<Event>> {
         let mut raw = unsafe { std::mem::zeroed() };
         let code = unsafe { sys::tg_zigbee_poll_event(&mut raw) };
         if code == sys::ESP_ERR_NOT_FOUND {
@@ -68,7 +64,7 @@ impl Coordinator {
             manufacturer: raw.manufacturer,
             tsn: raw.tsn,
         };
-        let event = match u32::from(raw.kind) {
+        Ok(Some(match u32::from(raw.kind) {
             sys::TG_ZB_NETWORK => Event::Network,
             sys::TG_ZB_JOIN => Event::Join { address, ieee },
             sys::TG_ZB_LEAVE => Event::Leave { address, ieee },
@@ -120,25 +116,24 @@ impl Coordinator {
             },
             sys::TG_ZB_ERROR => Event::Error { address, status },
             kind => bail!("Unknown Zigbee event kind {kind}"),
-        };
-        Ok(Some(event))
+        }))
     }
 
-    pub fn permit_join(&mut self, seconds: u8) -> Result<()> {
+    fn permit_join(&mut self, seconds: u8) -> Result<()> {
         check(
             unsafe { sys::tg_zigbee_permit_join(seconds) },
             "Zigbee permit join",
         )
     }
 
-    pub fn resolve(&mut self, address: u16) -> Result<()> {
+    fn resolve(&mut self, address: u16) -> Result<()> {
         check(
             unsafe { sys::tg_zigbee_resolve(address) },
             "Zigbee resolve identity",
         )
     }
 
-    pub fn address_for(&mut self, ieee: [u8; 8]) -> Result<u16> {
+    fn address_for(&mut self, ieee: [u8; 8]) -> Result<u16> {
         let mut address = 0xffff;
         check(
             unsafe { sys::tg_zigbee_address_for(ieee.as_ptr(), &mut address) },
@@ -147,14 +142,14 @@ impl Coordinator {
         Ok(address)
     }
 
-    pub fn discover(&mut self, address: u16) -> Result<()> {
+    fn discover(&mut self, address: u16) -> Result<()> {
         check(
             unsafe { sys::tg_zigbee_discover(address) },
             "Zigbee discover",
         )
     }
 
-    pub fn read(&mut self, target: Target, attribute: u16, id: u32) -> Result<()> {
+    fn read(&mut self, target: Target, attribute: u16, id: u32) -> Result<()> {
         check(
             unsafe {
                 sys::tg_zigbee_read_attribute(
@@ -169,7 +164,7 @@ impl Coordinator {
         )
     }
 
-    pub fn onoff(
+    fn onoff(
         &mut self,
         target: Target,
         ieee: [u8; 8],
@@ -194,7 +189,7 @@ impl Coordinator {
         }
     }
 
-    pub fn bind(&mut self, target: Target, ieee: [u8; 8], id: u32) -> Result<()> {
+    fn bind(&mut self, target: Target, ieee: [u8; 8], id: u32) -> Result<()> {
         check(
             unsafe {
                 sys::tg_zigbee_bind(
@@ -209,7 +204,7 @@ impl Coordinator {
         )
     }
 
-    pub fn reporting(&mut self, target: Target, config: Reporting, id: u32) -> Result<()> {
+    fn reporting(&mut self, target: Target, config: Reporting, id: u32) -> Result<()> {
         let mut raw = sys::tg_zigbee_reporting_t {
             attribute: config.attribute,
             value_type: config.value_type,
