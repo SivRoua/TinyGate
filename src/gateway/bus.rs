@@ -1,7 +1,6 @@
 //! UI reads a snapshot. Uplink receives an independent, bounded observation feed.
 //! Command delivery uses the durable command journal, separate from telemetry.
-use crate::gateway::device::{Property, Value};
-use crate::gateway::event::GatewayEvent;
+use crate::gateway::model::{GatewayEvent, Property, Value};
 use core::cell::Cell;
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_sync::channel::{Channel, Receiver};
@@ -70,7 +69,7 @@ mod tests {
         let receiver = uplink_receiver();
         while receiver.try_receive().is_ok() {}
         let before = uplink_dropped();
-        let device = crate::gateway::device::DeviceId::from_ieee([0x5a; 8]).unwrap();
+        let device = crate::gateway::model::DeviceId::from_ieee([0x5a; 8]).unwrap();
         for index in 0..=(CAPACITY + 1) {
             publish(GatewayEvent::Property {
                 device,

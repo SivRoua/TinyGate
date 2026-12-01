@@ -1,68 +1,133 @@
-//! Firmware assembly: the composition root.
-//!
-//! This is the only module that decides which capability runs on which
-//! executor. Everything it assembles comes from two sides: product
-//! capabilities in `gateway/` and their hardware adapters in `drivers/`.
+//! Firmware composition root: board probes, identity, UI thread, main executor.
+use crate::drivers::board::{button, rgb};
+use crate::drivers::sys;
 use crate::gateway::{self, command, identity};
 use crate::ui::{self, Ui};
 use anyhow::Result;
+use embassy_executor::{Executor, SpawnError, SpawnToken, Spawner};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
-use log::info;
+use log::{info, warn};
+use static_cell::StaticCell;
 
-pub mod board;
 mod runtime;
+
+static UI_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+static MAIN_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
 /// Assemble the gateway and run the dual-executor loop. Never returns while
 /// the firmware is healthy.
 pub fn run() -> Result<()> {
-    // Board assembly: each probe degrades individually and never blocks.
-    let hw = board::Hardware::probe();
-    hw.log_system()?;
-    let _ = hw; // lives for the whole firmware run; the loop below never exits
+    let hardware = Hardware::probe();
+    hardware.log_system()?;
 
-    // Connection identity per the contracts: persistent boot counter,
-    // boot-scoped boot_id, climbing seq.
-    let ident = match EspDefaultNvsPartition::take() {
+    let identity = boot_identity();
+    info!(
+        "Identity: gateway_id={} boot_id={} boot_counter={}",
+        identity.gateway_id(),
+        identity.boot_id,
+        identity.boot_counter
+    );
+
+    spawn_ui(Ui::new())?;
+    MAIN_EXECUTOR
+        .init(Executor::new())
+        .run(|spawner| spawn(spawner, gateway::zigbee::coordinator_service()))
+}
+
+// Board probes: every peripheral degrades individually, so a missing part
+// never blocks the firmware. The OLED is owned by `ui::Ui` instead.
+pub struct Hardware {
+    pub rgb: Option<rgb::Rgb>,
+    pub button: Option<button::Button>,
+}
+
+impl Hardware {
+    /// Probe all board peripherals, degrading each one on failure.
+    pub fn probe() -> Self {
+        Self {
+            rgb: probe_rgb(),
+            button: probe_button(),
+        }
+    }
+
+    /// Log chip, reset and heap state once at boot.
+    pub fn log_system(&self) -> anyhow::Result<()> {
+        let system = sys::system_info()?;
+        info!(
+            "Chip model={} revision={} cores={} reset={} heap={} min_heap={} largest={}",
+            system.chip_model,
+            system.revision,
+            system.cores,
+            system.reset_reason,
+            system.free_heap_bytes,
+            system.minimum_free_heap_bytes,
+            system.largest_free_block_bytes
+        );
+        Ok(())
+    }
+}
+
+fn probe_rgb() -> Option<rgb::Rgb> {
+    match rgb::Rgb::new() {
+        Ok(mut led) => {
+            if let Err(err) = led.set(0, 0, 255, 24) {
+                warn!("RGB init color: {err:#}");
+            }
+            Some(led)
+        }
+        Err(err) => {
+            warn!("RGB unavailable: {err:#}");
+            None
+        }
+    }
+}
+
+fn probe_button() -> Option<button::Button> {
+    match button::Button::new() {
+        Ok(button) => {
+            info!("Button ready: GPIO9 -> GND, pull-up, debounce=30ms long=1000ms");
+            Some(button)
+        }
+        Err(err) => {
+            warn!("Button unavailable: {err:#}");
+            None
+        }
+    }
+}
+
+fn boot_identity() -> identity::Identity {
+    match EspDefaultNvsPartition::take() {
         Ok(partition) => {
-            let ident = identity::Identity::from_partition(partition.clone());
+            let identity = identity::Identity::from_partition(partition.clone());
             if let Err(err) = command::init(partition) {
                 log::warn!("Command journal unavailable: {err:#}");
             }
-            ident
+            identity
         }
         Err(_) => identity::Identity::load(),
-    };
-    info!(
-        "Identity: gateway_id={} boot_id={} boot_counter={}",
-        ident.gateway_id(),
-        ident.boot_id,
-        ident.boot_counter
-    );
-    let _ = ident; // consumed by the uplink milestone
+    }
+}
 
-    // The screen runs on its own low-priority executor thread (DESIGN.md:
-    // never block radio timing); it receives everything over the bus.
-    // Executors are firmware-lifetime objects: leaked on purpose.
-    let screen = Ui::new();
+/// The screen gets its own low-priority executor thread. Without a panel the
+/// firmware keeps running degraded and the thread is never created.
+fn spawn_ui(screen: Option<Ui>) -> Result<()> {
+    let Some(screen) = screen else {
+        return Ok(());
+    };
     std::thread::Builder::new()
         .name("ui".into())
         .stack_size(12 * 1024)
         .spawn(move || {
-            let Some(screen) = screen else {
-                return; // no OLED probed: keep running degraded
-            };
-            let executor = Box::leak(Box::new(embassy_executor::Executor::new()));
-            executor.run(|spawner| {
-                let token = ui::task::ui_task(screen).expect("spawn UI task");
-                spawner.spawn(token);
-            });
-        })
-        .map_err(|err| anyhow::anyhow!("spawn UI thread: {err}"))?;
+            UI_EXECUTOR
+                .init(Executor::new())
+                .run(|spawner| spawn(spawner, ui::ui_task(screen)))
+        })?;
+    Ok(())
+}
 
-    // Main executor: radio access services, timers and later the uplink.
-    let executor = Box::leak(Box::new(embassy_executor::Executor::new()));
-    executor.run(|spawner| {
-        let token = gateway::access::zigbee::coordinator_service().expect("spawn Zigbee service");
-        spawner.spawn(token);
-    })
+fn spawn(spawner: Spawner, task: Result<SpawnToken<impl Sized>, SpawnError>) {
+    match task {
+        Ok(token) => spawner.spawn(token),
+        Err(err) => log::error!("Could not spawn task: {err:?}"),
+    }
 }

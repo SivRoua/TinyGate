@@ -1,7 +1,7 @@
 //! Compact, versioned command records. Existing JSON records remain readable.
 use super::Stored;
 use crate::gateway::command::{Failure, MAX_COMMAND_ID_BYTES, Outcome, SetPower};
-use crate::gateway::device::DeviceId;
+use crate::gateway::model::DeviceId;
 use anyhow::{Context, bail, ensure};
 
 const VERSION: u8 = 2;

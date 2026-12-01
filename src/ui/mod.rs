@@ -1,25 +1,69 @@
 //! The screen gateway: every OLED update goes through this module.
 //!
-//! `Ui::new` probes the display and takes sole ownership of it for the whole
-//! firmware run — no other code can reach the `Display`. The console state
-//! machine is backend-agnostic; this module is the only place that attaches
-//! the real OLED to it.
+//! `Ui::new` probes the display and owns it for the whole firmware run. The
+//! status page is fixed-layout: row 0 is the top bar, rows 2 and 4 are the
+//! status pair. `ViewState` is pure text; only `Ui` touches the panel.
 use crate::drivers::board::display::Display;
-use crate::ui::console::{Backend, Console};
-use crate::ui::icon::Icon;
+use crate::drivers::sys;
+use crate::gateway::bus::{self, UiSnapshot};
+use crate::gateway::model::{Property, Value};
 use anyhow::Result;
+use embassy_time::{Duration, Ticker};
 use log::{info, warn};
-
-pub mod console;
-pub mod icon;
-mod macros;
-pub mod task;
-pub mod view;
+use std::fmt;
 
 /// Text columns of the OLED canvas: 21 glyph cells of 6 px.
 const WIDTH: usize = 21;
 
-/// Link state for the persistent top bar.
+/// An 11x7 icon rendered from two paired character cells. `Display` maps
+/// U+E080..U+E0FF onto the C canvas icon code space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Icon {
+    left: u8,
+    right: u8,
+}
+
+macro_rules! icons {
+    ($($name:ident = ($left:literal, $right:literal)),* $(,)?) => {
+        impl Icon {
+            $(pub const $name: Icon = Icon { left: $left, right: $right };)*
+        }
+    };
+}
+
+icons! {
+    WIFI = (0x80, 0x81),
+    BLE = (0x82, 0x83),
+    ZB = (0x84, 0x85),
+    BAT = (0x86, 0x87),
+    LINK = (0x88, 0x89),
+    WARN = (0x8A, 0x8B),
+    HEART = (0x8C, 0x8D),
+    SIG = (0x8E, 0x8F),
+}
+
+impl Icon {
+    fn half_byte(&self, side: u8) -> char {
+        // Invariant: 0xE000 + u8 stays inside the Unicode private-use block.
+        char::from_u32(0xE000 + u32::from(side)).expect("valid private-use char")
+    }
+
+    pub fn half_left(&self) -> char {
+        self.half_byte(self.left)
+    }
+
+    pub fn half_right(&self) -> char {
+        self.half_byte(self.right)
+    }
+}
+
+impl fmt::Display for Icon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Write::write_char(f, self.half_left())?;
+        fmt::Write::write_char(f, self.half_right())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Links {
     pub wifi: bool,
@@ -27,38 +71,23 @@ pub struct Links {
     pub zigbee: bool,
 }
 
-impl Backend for Display {
-    fn write_line(&mut self, row: u8, text: &str) -> Result<()> {
-        Display::write_line(self, row, text)
-    }
-    fn flush_page(&mut self, row: u8) -> Result<()> {
-        Display::flush_page(self, row)
-    }
-    fn clear(&mut self) -> Result<()> {
-        Display::clear(self)
-    }
-}
-
 pub struct Ui {
-    console: Console<Display>,
+    display: Display,
 }
 
 impl Ui {
-    /// Probe the OLED and take it over, or `None` when absent — the firmware
-    /// keeps running degraded, like every other board probe. This is the
+    /// Probe the OLED and take it over, or `None` when absent. This is the
     /// only place the display driver is constructed.
     pub fn new() -> Option<Ui> {
         match Display::new() {
-            Ok(screen) => {
-                match screen.address() {
+            Ok(display) => {
+                match display.address() {
                     Ok(address) => {
                         info!("SSD1306 ready: SDA=20 SCL=19 address=0x{address:02X}")
                     }
                     Err(err) => warn!("OLED address probe: {err:#}"),
                 }
-                Some(Ui {
-                    console: Console::with_backend(screen),
-                })
+                Some(Ui { display })
             }
             Err(err) => {
                 warn!("OLED unavailable (SDA20/SCL19): {err:#}");
@@ -67,29 +96,144 @@ impl Ui {
         }
     }
 
-    /// Draw the persistent top bar: three link icons plus a right-aligned
-    /// clock. Icons occupy 6 of the 21 canvas columns.
-    pub fn draw_top_bar(&mut self, links: Links, time: &str) -> Result<()> {
+    /// Top bar plus the standard status pair. `time` is right-aligned.
+    pub fn draw(&mut self, links: Links, time: &str, line1: &str, line2: &str) -> Result<()> {
         let wifi = if links.wifi { Icon::WIFI } else { Icon::WARN };
         let ble = if links.ble { Icon::BLE } else { Icon::WARN };
-        let zb = if links.zigbee { Icon::ZB } else { Icon::WARN };
+        let zigbee = if links.zigbee { Icon::ZB } else { Icon::WARN };
         let width = WIDTH - 6;
-        crate::println_at!(self.console, 0, "{wifi}{ble}{zb}{time:>width$}")
+        self.row(0, &format!("{wifi}{ble}{zigbee}{time:>width$}"))?;
+        self.row(2, line1)?;
+        self.row(4, line2)
     }
 
-    /// Overwrite one canvas row (0..8), leaving the top bar to its owner.
-    pub fn draw_row(&mut self, row: u8, text: &str) -> Result<()> {
-        crate::println_at!(self.console, row, "{text}")
+    fn row(&mut self, row: u8, text: &str) -> Result<()> {
+        self.display.write_line(row, text)?;
+        self.display.flush_page(row)
     }
 
-    /// The standard status pair: canvas rows 2 and 4 in one call.
-    pub fn draw_status_pair(&mut self, line1: &str, line2: &str) -> Result<()> {
-        self.draw_row(2, line1)?;
-        self.draw_row(4, line2)
-    }
-
-    /// Blank the panel and reset the status-page cursor.
     pub fn clear(&mut self) -> Result<()> {
-        self.console.clear()
+        self.display.clear()
+    }
+}
+
+#[derive(Default)]
+pub struct ViewState {
+    zigbee_ready: bool,
+    ble_ready: bool,
+    wifi_ready: bool,
+    peer: Option<(u16, bool)>,
+    latest: Option<String>,
+}
+
+impl ViewState {
+    pub fn apply(&mut self, snapshot: UiSnapshot) {
+        self.zigbee_ready = snapshot.zigbee_ready;
+        self.peer = snapshot.peer;
+        self.latest = snapshot.latest.map(|(property, value)| {
+            let (label, unit) = match property {
+                Property::Temperature => ("TEMP", " C"),
+                Property::Power => ("PWR", ""),
+            };
+            format!("{label} {}{unit}", render_value(&value))
+        });
+    }
+
+    /// Pure status-page text. `Ui` only applies it to the panel.
+    pub fn lines(&self) -> (Links, String, String) {
+        let links = Links {
+            wifi: self.wifi_ready,
+            ble: self.ble_ready,
+            zigbee: self.zigbee_ready,
+        };
+        let line1 = match self.peer {
+            Some((address, true)) => format!("PEER {address:#06X} UP"),
+            Some((address, false)) => format!("PEER {address:#06X} DOWN"),
+            None if self.zigbee_ready => "ZB READY NO DEV".to_string(),
+            None => "ZB OFFLINE".to_string(),
+        };
+        let line2 = self.latest.clone().unwrap_or_else(|| "NO DATA".to_string());
+        (links, line1, line2)
+    }
+}
+
+/// Short rendering for the status page (5x7 font: ASCII, no unit glyph).
+pub fn render_value(value: &Value) -> String {
+    match value {
+        Value::Bool(on) => if *on { "ON" } else { "OFF" }.to_string(),
+        Value::Number(value) => format!("{value:.2}"),
+        Value::Text(text) => (*text).to_string(),
+    }
+}
+
+/// No wall clock exists yet (SNTP is not wired): show uptime, not fake time.
+fn uptime_clock() -> String {
+    let uptime_ms = sys::system_info().map(|info| info.uptime_ms).unwrap_or(0);
+    let total_seconds = uptime_ms / 1000;
+    format!(
+        "{:02}:{:02}",
+        total_seconds / 3600,
+        (total_seconds % 3600) / 60
+    )
+}
+
+/// Sole screen writer, on its own low-priority executor thread.
+#[embassy_executor::task]
+pub async fn ui_task(mut ui: Ui) {
+    lower_own_priority();
+    let mut state = ViewState::default();
+    let mut ticker = Ticker::every(Duration::from_secs(1));
+    loop {
+        state.apply(bus::ui_snapshot());
+        let (links, line1, line2) = state.lines();
+        if let Err(err) = ui.draw(links, &uptime_clock(), &line1, &line2) {
+            warn!("OLED: {err:#}");
+        }
+        ticker.next().await;
+    }
+}
+
+fn lower_own_priority() {
+    use esp_idf_svc::sys;
+    unsafe {
+        let handle = sys::xTaskGetCurrentTaskHandle();
+        sys::vTaskPrioritySet(handle, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_formats_as_two_private_use_chars() {
+        let text = format!("{} UP", Icon::WIFI);
+        let chars: Vec<u32> = text.chars().map(|c| c as u32).collect();
+        assert_eq!(
+            chars,
+            vec![0xE080, 0xE081, b' ' as u32, 'U' as u32, 'P' as u32]
+        );
+        assert_eq!(Icon::SIG.half_right() as u32, 0xE08F);
+    }
+
+    #[test]
+    fn values_render_for_the_status_page() {
+        assert_eq!(render_value(&Value::Bool(true)), "ON");
+        assert_eq!(render_value(&Value::Number(25.5)), "25.50");
+        assert_eq!(render_value(&Value::Text("BOOT")), "BOOT");
+    }
+
+    #[test]
+    fn view_state_maps_peer_and_latest_value() {
+        let mut state = ViewState::default();
+        state.apply(UiSnapshot {
+            zigbee_ready: true,
+            peer: Some((0x1234, true)),
+            latest: Some((Property::Temperature, Value::Number(25.5))),
+        });
+        let (links, line1, line2) = state.lines();
+        assert!(links.zigbee);
+        assert_eq!(line1, "PEER 0X1234 UP");
+        assert_eq!(line2, "TEMP 25.50 C");
     }
 }

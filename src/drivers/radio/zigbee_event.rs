@@ -1,4 +1,5 @@
-//! Value copies of SDK events. Application property decoding lives in gateway access.
+//! Value copies of SDK events and the radio seam the access service talks to.
+use anyhow::Result;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
@@ -110,4 +111,35 @@ pub enum OnOffError {
     RouteChanged,
     Busy,
     Submit(i32),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Status {
+    pub ready: bool,
+    pub channel: u8,
+    pub pan_id: u16,
+    pub last_peer: u16,
+    pub dropped_events: u32,
+    pub join_open: bool,
+}
+
+/// The only seam the Zigbee access service sees. The real adapter is
+/// [`super::zigbee::Coordinator`]; host tests provide a fake.
+pub trait Radio {
+    fn status(&mut self) -> Result<Status>;
+    fn poll(&mut self) -> Result<Option<Event>>;
+    fn permit_join(&mut self, seconds: u8) -> Result<()>;
+    fn resolve(&mut self, address: u16) -> Result<()>;
+    fn address_for(&mut self, ieee: [u8; 8]) -> Result<u16>;
+    fn discover(&mut self, address: u16) -> Result<()>;
+    fn read(&mut self, target: Target, attribute: u16, id: u32) -> Result<()>;
+    fn onoff(
+        &mut self,
+        target: Target,
+        ieee: [u8; 8],
+        on: bool,
+        id: u32,
+    ) -> std::result::Result<(), OnOffError>;
+    fn bind(&mut self, target: Target, ieee: [u8; 8], id: u32) -> Result<()>;
+    fn reporting(&mut self, target: Target, config: Reporting, id: u32) -> Result<()>;
 }

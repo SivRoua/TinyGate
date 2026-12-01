@@ -12,33 +12,28 @@
 
 ```text
 src/
-  main.rs                  启动 ESP-IDF 运行时，调用 app::run()
-  lib.rs                   模块清单与分层规则
-  app/                     组合根：只做装配，不放业务规则
-    mod.rs                 board + identity + 双 executor + 服务注册
-    board.rs               板级探测，逐项降级为 Option
-    runtime.rs             critical-section 的 FreeRTOS 实现
-  drivers/                 C 适配层：tg_* 的薄封装与所有权守卫
-    lease.rs               单所有者 Lease + C 错误码映射
-    board/                 板载外设：button/rgb/display/sdcard/power
-    radio/                 射频协议：ble/ble_ad/zigbee/zigbee_event
-    net/                   Wi-Fi
-    sys/                   芯片服务：system/temperature
-  gateway/                 产品领域与能力服务
-    device.rs              物模型：Protocol/Property/Value
-    event.rs               网关事件：GatewayEvent（设备身份、在场、属性）
-    bus.rs                 UI 最新快照和独立上云队列
-    command/               set_power 入口及持久化结果交付
-    identity.rs            gateway_id、boot_counter、boot_id、seq
-    access/                接入能力
-      zigbee/              Zigbee 协调器服务，含发现、上报、在场与控制
-  ui/                      展示层：唯一允许写 OLED 的地方
-    console.rs             状态页行缓冲与分页刷新（后端无关）
-    icon.rs                图标词汇
-    macros.rs              print!/println!/print_at!/println_at!
-    view.rs                事件 → 屏幕文本
-    task.rs                低优先级 UI 任务
+  main.rs                 启动 ESP-IDF 运行时，调用 app::run()
+  lib.rs                  模块清单与分层规则
+  app/                    组合根：只做装配，不放业务规则
+    mod.rs                板级探测、identity、双 executor、任务 spawn
+    runtime.rs            critical-section 的 FreeRTOS 实现
+  drivers/                C 适配层：tg_* 的薄封装与所有权守卫
+    lease.rs              单所有者 Lease + C 错误码映射
+    board/                button / rgb / display
+    radio/                zigbee / zigbee_event（含 Radio seam）
+    sys/                  system
+  gateway/                产品领域与能力服务
+    model.rs              DeviceId / Property / Value / GatewayEvent
+    bus.rs                UI 最新快照和独立上云队列
+    command/              set_power 入口、Store seam 与持久化结果
+    identity.rs           gateway_id、boot_counter、boot_id、seq
+    zigbee/               协调器任务 + 纯策略状态机
+  ui/                     展示层：唯一允许写 OLED 的地方
+    mod.rs                图标、状态页文本、低优先级 UI 任务
 ```
+
+Wi-Fi、BLE、SD、电源与温度驱动随 M3–M5 落地时再加回
+`drivers/`，不在主线预建空封装。
 
 ## 依赖方向
 
@@ -49,6 +44,7 @@ main ──> app ──> gateway ──> drivers
 
 - `drivers/` 不依赖 `gateway/`、`ui/`、`app/`。
 - `gateway/` 只能通过 `drivers/` 访问硬件。设备身份与命令模块通过共享的 esp-idf-svc NVS 服务持久化业务数据。
+- `gateway/zigbee` 只依赖两个 seam：`drivers::radio::zigbee_event::Radio` 和 `gateway::command::Store`。策略可在宿主机上用 fake 驱动，不碰 C 或 NVS。
 - `ui/` 只能通过 `drivers/board/display` 拿屏幕，且 `Display` 只由 `Ui::new` 构造。
 - `app/` 可以依赖所有层，但只做装配与生命周期管理。
 
@@ -72,7 +68,7 @@ main ──> app ──> gateway ──> drivers
 - Rust 业务测试留在 `src/**` 单测或 `tests/**` 宿主测试；mock 的是 `drivers` 门面，不是 C 源码。
 - `tg_*.h` / `platform_bindings.h` 是 ABI 边界。改头必须同时给 Rust `extern "C"` 与门面适配，单独改头导致编译失败不算完成。
 - 一个 PR 只动一侧；跨边界改动显式标注并互审，禁止顺带格式化或重排对方目录。
-- 唯一例外是图标：Rust 侧可为加图标改 `display_canvas.c` 的 `icons[]` 并同步 `src/ui/icon.rs`；越过 `0x8F` 码位时由 C 侧调整 `tests/display_canvas_test.c` 的空白约定，Rust 侧不改该测试。
+- 唯一例外是图标：Rust 侧可为加图标改 `display_canvas.c` 的 `icons[]` 并同步 `src/ui/mod.rs` 的图标常量；越过 `0x8F` 码位时由 C 侧调整 `tests/display_canvas_test.c` 的空白约定，Rust 侧不改该测试。
 
 ## 单一所有者与串行契约
 
@@ -106,13 +102,13 @@ C 事件队列 ──> Zigbee 服务 ──> GatewayEvent ──┬─> UI 最�
 
 ## 产品里程碑与落点
 
-| 里程碑 | 能力 | 代码落点 |
-| --- | --- | --- |
-| M1（已完成） | Zigbee 接入观察、身份、UI 状态页 | `gateway/access/zigbee/`、`gateway/identity.rs`、`ui/` |
-| M2 | Zigbee 本地 `set_power`、回读确认、命令去重与结果交付 | `gateway/command/`、`gateway/access/zigbee/` |
-| M3 | Wi-Fi + MQTT 上云：events/status/commands/results、心跳、断网补传 | `gateway/uplink/`、`drivers/net/wifi.rs` |
-| M4 | SD 上的 `rules.toml` 本地 TCA、离线队列持久化 | `gateway/rules/`、`gateway/storage/`、`drivers/board/sdcard.rs` |
-| M5 | BLE 执行设备接入与 GATT 控制 | `gateway/access/ble.rs`、`drivers/radio/ble.rs` |
-| 贯穿 | 掉电保持：mains-loss 检测 + 快速保存窗口、按键交互、配网 | `gateway/power.rs`、`ui/`、`drivers/board/power.rs` |
+| 里程碑 | 能力 | 代码落点 | 状态 |
+| --- | --- | --- | --- |
+| M1 | Zigbee 接入观察、身份、UI 状态页 | `gateway/zigbee/`、`gateway/identity.rs`、`ui/` | Implemented；Host Tested；Hardware Verified 待上板 |
+| M2 | Zigbee 本地 `set_power`、回读确认、命令去重与结果交付 | `gateway/command/`、`gateway/zigbee/` | Implemented；Host Tested；Hardware Verified 待上板 |
+| M3 | Wi-Fi + MQTT 上云：events/status/commands/results、心跳、断网补传 | `gateway/uplink/`、`drivers/net/wifi.rs`（届时新增） | Planned |
+| M4 | SD 上的 `rules.toml` 本地 TCA、离线队列持久化 | `gateway/rules/`、`gateway/storage/`、`drivers/board/sdcard.rs`（届时新增） | Planned |
+| M5 | BLE 执行设备接入与 GATT 控制 | `gateway/ble.rs`、`drivers/radio/ble.rs`（届时新增） | Planned |
+| 贯穿 | 掉电保持：mains-loss 检测 + 快速保存窗口、按键交互、配网 | `gateway/power.rs`、`ui/`、`drivers/board/power.rs`（届时新增） | Planned |
 
 未落地的能力只在文档中占位，不在 `src/` 里建空模块；实现时按上表落点新增目录。

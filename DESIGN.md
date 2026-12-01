@@ -85,10 +85,6 @@
 - 硬件/C 负责设备协议映射，Rust 负责网关消息与执行语义，云端负责 API、权限与客户端；跨边界修改共同确认并同步更新契约与样例。
 - 首期通过两台 ESP32-S3 BLE 执行模拟器验证独立控制、实际反馈、超时和重复请求；当前扫描接口不能视为已完成 GATT 控制。
 
-### 2026-11-19 超级电容掉电保持与载板设计
-
-载板 Type‑C 供电，首板使用一颗 SP-5R5-Z474VYA，给外电断开后的一小批写入留出时间。运行中分批同步，掉电后完成最后一小批数据并卸载 TF 卡，然后关机。保存窗口和可写数据量由首板测定。SuperMini 自带 USB‑C 留在外壳内部，用于开盖烧录。详见 [Rev A 电源与 PCB 设计](hardware/lceda/README.md#超级电容掉电保持)。
-
 ### 2026-11-20 屏幕只能由 UI 层更新
 
 - **规则**：OLED 的所有更新必须经由 `crate::ui`（`Ui` 及其方法），任何业务代码不得直接持有或调用 `Display` 驱动。
@@ -142,7 +138,7 @@
   3. ABI 变更（`components/*/include/tg_*.h`、`components/platform_bindings.h`）必须成对交付：C 头文件变更与 Rust 门面适配放在同一变更集，或明确拆成“C ABI → Rust 适配”两个连续 PR。只改头导致主线编译失败不算完成，PR 描述必须写“ABI 变更”。
   4. 一个 PR 只动一侧目录。跨边界改动必须显式标注并请对方 review；禁止借 `feat(zigbee)` 之类 scope 顺带重排、格式化、改写对方目录。
   5. 判定标准是语言归属，不是目录名：Rust 代码（含 `tests/zigbee-host/**` 这类宿主测试夹具）只由 Rust 侧维护。C 侧可以运行该夹具、在 issue 里提出用例需求，但不能直接改；现有 Rust API 不可测时，由 Rust 侧先做可测性重构。
-- **图标豁免（唯一例外）**：Rust 侧可以为新增或调整 OLED 图标，直接修改 `components/tg_display/src/display_canvas.c` 的 `icons[]` 半字形表与码位注释，并在同一 PR 更新 `src/ui/icon.rs` 的常量。范围仅限图标数据；不得顺手改 `glyph()`、字体表、`tg_canvas_*`、`display_canvas.h` 或其他 C 文件。需要扩大图标数组结构或调整码位规划时先与 C 侧确认。
+- **图标豁免（唯一例外）**：Rust 侧可以为新增或调整 OLED 图标，直接修改 `components/tg_display/src/display_canvas.c` 的 `icons[]` 半字形表与码位注释，并在同一 PR 更新 `src/ui/mod.rs` 的图标常量。范围仅限图标数据；不得顺手改 `glyph()`、字体表、`tg_canvas_*`、`display_canvas.h` 或其他 C 文件。需要扩大图标数组结构或调整码位规划时先与 C 侧确认。
   - 当前 `0x90..0xFF` 被 `tests/display_canvas_test.c` 约定为空白；扩展图标若越过 `0x8F`，由 C 侧同步调整该测试，Rust 侧不直接改 `tests/*_test.c`。
   - 除本豁免外，`components/**` 仍按第 2 条归 C 侧。
 - **测试责任**：
@@ -151,4 +147,18 @@
   - 上板联调共同进行，验收记录分清各自负责项；“联调需要”不构成 `src/**` 的写权限。
 - **执行**：`.github/CODEOWNERS` 对两侧目录分别要求对应 owner review，PR 模板加入边界检查项；GitHub 分支保护需开启 “Require review from Code Owners” 才会真正生效。发现越界提交时要求拆分，不合并混合提交。
 - **历史处理**：`b47da04`、`3fdafd0` 已合并的混合改动不回滚；其中位于 `src/**` 的测试模块由 Rust 侧接手维护，后续修改按本条执行。若其中测试实际在验证 C ABI 语义，迁移到 `components/<name>/test/**` 或 `tests/*_test.c`，不留在 `src/`。
+
+### 2026-11-28 Rust 主线重写：一个策略、两个 seam
+
+- **问题**：Zigbee 的 Rust 侧有 `Service` / `Active` / `Maintenance` / `Transaction` / `Receipt` / `Operation` 六层状态，`mod.rs` 1007 行且测试混在实现里；`app` 用 `Box::leak` 和重复 `thread::Builder` 装配 executor；UI 为固定 21×8 状态页却保留终端式 console/macros；`drivers` 预建了 M3–M5 才用的 Wi-Fi/BLE/SD/电源/温度封装。
+- **新结构**：
+  - `gateway/zigbee/` 只有一个策略状态机 `service.rs`：peer 表、`Pending` 匹配、发现/绑定/上报/轮询、命令回读与恢复都在同一处。`mod.rs` 仅保留 `Coordinator` 任务适配。
+  - `drivers/radio/zigbee_event.rs` 定义 `Radio` seam；`gateway/command/model.rs` 定义 `Store` seam。策略只依赖这两个 trait，宿主测试用 fake radio + 内存 store 驱动真实策略，不碰 C/NVS。
+  - `app/mod.rs` 用 `StaticCell<Executor>` 和单一 `spawn` helper；没有 `Box::leak`，UI 线程和主 executor 只装配一次。
+  - `ui/mod.rs` 改为固定版式：图标 + `ViewState` 纯文本 + 一次 `Ui::draw`；删除 console/macros。原 console 分页测试随该功能一起移除，不是为通过测试而削弱断言。`gateway/model.rs` 合并原 `device.rs` 与 `event.rs`。
+  - 删除主线未使用的 `drivers/net`、BLE、SD、电源、温度封装；按上表在 M3–M5 落地时加回，不预建空模块。
+- **不变**：C ABI、`tg_*` 组件、contracts、命令日志格式与保留规则、Zigbee 发现/上报/回读行为都不变；C 侧文件未改动。
+- **结果**：`src/` 从 41 个文件约 4.2k 行降到 26 个文件约 3.2k 行；宿主测试 13 个全过，`cargo check` 通过。`static_cell` 只用于 executor 静态槽，避免 `Box::leak`，无运行时开销。后续若继续压代码，优先删行为而不是压状态机。
+
+
 

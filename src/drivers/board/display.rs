@@ -11,12 +11,12 @@ static OWNED: AtomicBool = AtomicBool::new(false);
 /// calls must stay on the owning UI task — the C driver serializes nothing
 /// itself. The task structure enforces the single-caller contract; the
 /// executor never migrates the task between threads.
-pub struct Display {
+pub(crate) struct Display {
     lease: Lease,
 }
 
 impl Display {
-    pub fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let mut lease = Lease::acquire(&OWNED, "OLED")?;
         if let Err(err) = check(unsafe { sys::tg_display_init() }, "OLED init") {
             let cleanup = unsafe { sys::tg_display_deinit() };
@@ -32,7 +32,7 @@ impl Display {
         self.lease.ensure("OLED")
     }
 
-    pub fn address(&self) -> Result<u8> {
+    pub(crate) fn address(&self) -> Result<u8> {
         self.ensure()?;
         let mut address = 0;
         check(
@@ -42,12 +42,12 @@ impl Display {
         Ok(address)
     }
 
-    pub fn clear(&mut self) -> Result<()> {
+    pub(crate) fn clear(&mut self) -> Result<()> {
         self.ensure()?;
         check(unsafe { sys::tg_display_clear() }, "OLED clear")
     }
 
-    pub fn write_line(&mut self, row: u8, text: &str) -> Result<()> {
+    pub(crate) fn write_line(&mut self, row: u8, text: &str) -> Result<()> {
         self.ensure()?;
         let text = encode_display_text(text)?;
         check(
@@ -57,7 +57,7 @@ impl Display {
     }
 
     /// Refresh a single text row (rows map 1:1 to SSD1306 pages).
-    pub fn flush_page(&mut self, row: u8) -> Result<()> {
+    pub(crate) fn flush_page(&mut self, row: u8) -> Result<()> {
         self.ensure()?;
         check(
             unsafe { sys::tg_display_flush_page(row) },
@@ -65,7 +65,7 @@ impl Display {
         )
     }
 
-    pub fn shutdown(&mut self) -> Result<()> {
+    pub(crate) fn shutdown(&mut self) -> Result<()> {
         self.ensure()?;
         check(unsafe { sys::tg_display_deinit() }, "OLED deinit")?;
         self.lease.release();
@@ -80,10 +80,10 @@ impl Display {
 /// owner in a `loop { sleep }` — never leak it.
 impl Drop for Display {
     fn drop(&mut self) {
-        if self.lease.is_active() {
-            if let Err(err) = self.shutdown() {
-                log::error!("{err:#}");
-            }
+        if self.lease.is_active()
+            && let Err(err) = self.shutdown()
+        {
+            log::error!("{err:#}");
         }
     }
 }
