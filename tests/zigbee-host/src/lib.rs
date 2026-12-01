@@ -79,7 +79,7 @@ mod tests {
     use super::*;
     use crate::command::{Failure, Outcome, SetPower, Store, Work};
     use crate::model::DeviceId;
-    use crate::service::{Phase, Service};
+    use crate::service::{Op, Pending, Phase, Receipt, Service, decode};
     use crate::zigbee_event::{
         Attribute, Event, OnOffError, Payload, Radio, Reporting, Source, Status, Target,
         VALUE_CAPACITY,
@@ -183,6 +183,28 @@ mod tests {
             tsn,
             profile: 0x0104,
             manufacturer: 0xffff,
+        }
+    }
+
+    fn raw(cluster: u16, value_type: u8, data: &[u8]) -> Attribute {
+        let mut bytes = [0; VALUE_CAPACITY];
+        bytes[..data.len()].copy_from_slice(data);
+        Attribute {
+            source: Source {
+                target: Target { cluster, ..TARGET },
+                ieee: IEEE,
+                profile: 0x0104,
+                manufacturer: 0xffff,
+                tsn: 1,
+            },
+            id: 0,
+            value_type,
+            status: 0,
+            is_report: true,
+            payload: Payload::Complete {
+                bytes,
+                len: data.len() as u8,
+            },
         }
     }
 
@@ -356,6 +378,77 @@ mod tests {
         service.store.work.push(work("rejoin", true));
         service.tick(Some(&mut radio));
         assert_eq!(radio.writes.last().unwrap().0, new_target);
+    }
+
+    #[test]
+    fn decode_accepts_only_standard_attributes_with_valid_values() {
+        let temperature = raw(0x0402, 0x29, &(-1250i16).to_le_bytes());
+        let power = raw(0x0006, 0x10, &[1]);
+        assert_eq!(
+            decode(&temperature),
+            Some((
+                crate::model::Property::Temperature,
+                crate::model::Value::Number(-12.5)
+            ))
+        );
+        assert_eq!(
+            decode(&power),
+            Some((
+                crate::model::Property::Power,
+                crate::model::Value::Bool(true)
+            ))
+        );
+        assert_eq!(decode(&Attribute { status: 1, ..power }), None);
+        assert_eq!(decode(&raw(0x0006, 0x10, &[2])), None);
+        assert_eq!(decode(&raw(0x0402, 0x29, &i16::MIN.to_le_bytes())), None);
+        assert_eq!(decode(&raw(0x0405, 0x21, &5000u16.to_le_bytes())), None);
+    }
+
+    #[test]
+    fn pending_matches_an_early_read_by_identity_endpoint_and_tsn() {
+        let mut pending = Pending::new(42, TARGET, IEEE, Op::Read(0), Instant::now());
+        let source = source(TARGET, IEEE, 8);
+        let attribute = Attribute {
+            source,
+            id: 0,
+            value_type: 0x10,
+            status: 0,
+            is_report: false,
+            payload: Payload::Unavailable,
+        };
+        assert_eq!(pending.feed(Event::Attribute(attribute)), None);
+        assert_eq!(
+            pending.feed(Event::Transmitted {
+                target: TARGET,
+                request_id: 42,
+                tsn: 8,
+                status: 0
+            }),
+            Some(Receipt::Attribute(attribute))
+        );
+    }
+
+    #[test]
+    fn pending_accepts_the_all_records_configuration_ack() {
+        let mut pending = Pending::new(43, TARGET, IEEE, Op::Configure(0), Instant::now());
+        let source = source(TARGET, IEEE, 9);
+        assert_eq!(
+            pending.feed(Event::Transmitted {
+                target: TARGET,
+                request_id: 43,
+                tsn: 9,
+                status: 0
+            }),
+            None
+        );
+        assert_eq!(
+            pending.feed(Event::ReportingConfigured {
+                source,
+                attribute: u16::MAX,
+                status: 0
+            }),
+            Some(Receipt::Configured)
+        );
     }
 
     #[test]

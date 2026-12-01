@@ -10,14 +10,19 @@ static NETWORK_TIME: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
 
 /// Call after a trusted clock synchronization. Clear on loss of clock validity.
 pub fn set_network_time(epoch_ms: Option<u64>) {
-    *NETWORK_TIME.lock().unwrap() = epoch_ms.map(|ms| (ms, Instant::now()));
+    *network_time() = epoch_ms.map(|ms| (ms, Instant::now()));
 }
 
 pub(crate) fn utc_now() -> Option<u64> {
+    network_time().map(|(ms, instant)| ms.saturating_add(instant.elapsed().as_millis()))
+}
+
+/// Firmware panics abort, so a poisoned clock lock can only appear in host
+/// tests; recovering the guard keeps one failed test from cascading.
+fn network_time() -> std::sync::MutexGuard<'static, Option<(u64, Instant)>> {
     NETWORK_TIME
         .lock()
-        .unwrap()
-        .map(|(ms, instant)| ms.saturating_add(instant.elapsed().as_millis()))
+        .unwrap_or_else(|poison| poison.into_inner())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

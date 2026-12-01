@@ -44,6 +44,7 @@ icons! {
 
 impl Icon {
     fn half_byte(&self, side: u8) -> char {
+        // Invariant: 0xE000 + u8 stays inside the Unicode private-use block.
         char::from_u32(0xE000 + u32::from(side)).expect("valid private-use char")
     }
 

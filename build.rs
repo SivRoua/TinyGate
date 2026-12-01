@@ -51,45 +51,38 @@ fn watch_components() -> u64 {
     let mut stamp = 0u64;
     for file in &files {
         println!("cargo:rerun-if-changed={}", file.display());
-        if let Some(secs) = mtime_secs(file) {
-            stamp = stamp.wrapping_mul(31).wrapping_add(secs);
-        }
+        let secs =
+            mtime_secs(file).unwrap_or_else(|| panic!("cannot read mtime for {}", file.display()));
+        stamp = stamp.wrapping_mul(31).wrapping_add(secs);
     }
 
     match (find_sdk_build_tree(), find_ninja()) {
         (Some(tree), Some(ninja)) => {
             if let Err(err) = run_ninja(&ninja, &tree) {
-                println!(
-                    "cargo:warning=incremental C build failed ({err}); C changes need cargo clean -p esp-idf-sys"
-                );
+                panic!("incremental C build failed: {err}");
             }
         }
-        (tree, ninja) => {
-            if tree.is_none() {
-                // First build in a fresh target dir: esp-idf-sys creates the
-                // tree itself on its own first run; nothing to drive here.
-                println!("cargo:warning=SDK build tree not found; skipping incremental C build");
-            }
-            if ninja.is_none() {
-                println!(
-                    "cargo:warning=ninja.exe not found under ~/.espressif/tools or PATH; \
-                     C changes need cargo clean -p esp-idf-sys"
-                );
-            }
+        (Some(_), None) => {
+            panic!("SDK build tree exists but ninja was not found; cannot verify C changes");
+        }
+        (None, _) => {
+            // First build in a fresh target dir: esp-idf-sys creates the tree
+            // itself on its own first run; nothing to drive here.
+            println!("cargo:warning=SDK build tree not found; esp-idf-sys will build it");
         }
     }
     stamp
 }
 
 /// Drive ninja against the SDK tree, forwarding the configure environment
-/// so a cmake re-run stays valid; a failed build degrades to a warning
-/// instead of panicking (the legacy clean path remains the recovery).
+/// so a cmake re-run stays valid. A failed C build is fatal: reporting
+/// success while the C libraries are stale is worse than failing the build.
 fn run_ninja(ninja: &Path, tree: &Path) -> Result<(), String> {
     let out_dir = tree.ancestors().nth(1).unwrap_or(tree);
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let mut command = Command::new(ninja);
     command.arg("-C").arg(tree);
-    for (key, value) in configure_env(&out_dir, &manifest) {
+    for (key, value) in configure_env(out_dir, &manifest) {
         command.env(key, value);
     }
     let status = command
@@ -145,10 +138,7 @@ fn idf_target(out_dir: &Path) -> Option<String> {
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(err) => {
-            println!("cargo:warning=cannot read {}: {err}", dir.display());
-            return;
-        }
+        Err(err) => panic!("cannot read {}: {err}", dir.display()),
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -212,6 +202,11 @@ fn find_ninja() -> Option<PathBuf> {
             }
         }
     }
-    // Fall back to PATH resolution by returning a bare command name.
-    Some(PathBuf::from("ninja"))
+    // Fall back to PATH only if the command actually exists.
+    Command::new("ninja")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|_| PathBuf::from("ninja"))
 }

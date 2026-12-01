@@ -155,10 +155,10 @@
   - `gateway/zigbee/` 只有一个策略状态机 `service.rs`：peer 表、`Pending` 匹配、发现/绑定/上报/轮询、命令回读与恢复都在同一处。`mod.rs` 仅保留 `Coordinator` 任务适配。
   - `drivers/radio/zigbee_event.rs` 定义 `Radio` seam；`gateway/command/model.rs` 定义 `Store` seam。策略只依赖这两个 trait，宿主测试用 fake radio + 内存 store 驱动真实策略，不碰 C/NVS。
   - `app/mod.rs` 用 `StaticCell<Executor>` 和单一 `spawn` helper；没有 `Box::leak`，UI 线程和主 executor 只装配一次。
-  - `ui/mod.rs` 改为固定版式：图标 + `ViewState` 纯文本 + 一次 `Ui::draw`；删除 console/macros。`gateway/model.rs` 合并原 `device.rs` 与 `event.rs`。
+  - `ui/mod.rs` 改为固定版式：图标 + `ViewState` 纯文本 + 一次 `Ui::draw`；删除 console/macros。原 console 分页测试随该功能一起移除，不是为通过测试而削弱断言。`gateway/model.rs` 合并原 `device.rs` 与 `event.rs`。
   - 删除主线未使用的 `drivers/net`、BLE、SD、电源、温度封装；按上表在 M3–M5 落地时加回，不预建空模块。
 - **不变**：C ABI、`tg_*` 组件、contracts、命令日志格式与保留规则、Zigbee 发现/上报/回读行为都不变；C 侧文件未改动。
-- **结果**：`src/` 从 41 个文件约 4.2k 行降到 26 个文件约 3.2k 行；宿主测试 10 个全过，`cargo check` 通过。后续若继续压代码，优先删行为而不是压状态机。
+- **结果**：`src/` 从 41 个文件约 4.2k 行降到 26 个文件约 3.2k 行；宿主测试 13 个全过，`cargo check` 通过。`static_cell` 只用于 executor 静态槽，避免 `Box::leak`，无运行时开销。后续若继续压代码，优先删行为而不是压状态机。
 
 
 
