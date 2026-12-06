@@ -2,11 +2,10 @@
 mod journal;
 pub mod model;
 
-pub use model::Work;
 pub(crate) use model::utc_now;
 pub use model::{
     Failure, MAX_COMMAND_ID_BYTES, MAX_TTL_MS, Outcome, ResultEvent, SetPower, Store, SubmitError,
-    set_network_time,
+    Work, set_network_time,
 };
 
 use crate::gateway::model::DeviceId;

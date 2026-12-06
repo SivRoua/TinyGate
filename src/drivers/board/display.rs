@@ -1,5 +1,5 @@
 //! Single-owner OLED facade. C owns I2C and framebuffer; Rust owns presentation.
-use crate::drivers::lease::{Lease, check};
+use crate::drivers::lease::{Lease, check, impl_driver_drop};
 use anyhow::Result;
 use esp_idf_svc::sys;
 use std::ffi::CString;
@@ -17,19 +17,18 @@ pub(crate) struct Display {
 
 impl Display {
     pub(crate) fn new() -> Result<Self> {
-        let mut lease = Lease::acquire(&OWNED, "OLED")?;
+        let lease = Lease::acquire(&OWNED, "OLED")?;
         if let Err(err) = check(unsafe { sys::tg_display_init() }, "OLED init") {
-            let cleanup = unsafe { sys::tg_display_deinit() };
-            if cleanup == sys::ESP_OK || cleanup == sys::ESP_ERR_INVALID_STATE {
-                lease.release();
-            }
+            // C leaves cleanup to `tg_display_deinit`; keep the lease unless it
+            // can confirm the I2C device and bus are gone.
+            lease.release_if_clean(unsafe { sys::tg_display_deinit() });
             return Err(err);
         }
         Ok(Self { lease })
     }
 
     fn ensure(&self) -> Result<()> {
-        self.lease.ensure("OLED")
+        self.lease.ensure()
     }
 
     pub(crate) fn address(&self) -> Result<u8> {
@@ -73,20 +72,12 @@ impl Display {
     }
 }
 
-/// Drop is the clean-shutdown path, not a bug to dodge: when the single
-/// long-lived owner goes away, the panel powers off and the I2C bus is
-/// released. Keep the `Display` in one owner for the whole firmware run
-/// (the UI task). To freeze on a frame for visual inspection, park that
-/// owner in a `loop { sleep }` — never leak it.
-impl Drop for Display {
-    fn drop(&mut self) {
-        if self.lease.is_active()
-            && let Err(err) = self.shutdown()
-        {
-            log::error!("{err:#}");
-        }
-    }
-}
+// Drop is the clean-shutdown path, not a bug to dodge: when the single
+// long-lived owner goes away, the panel powers off and the I2C bus is
+// released. Keep the `Display` in one owner for the whole firmware run
+// (the UI task). To freeze on a frame for visual inspection, park that
+// owner in a `loop { sleep }` — never leak it.
+impl_driver_drop!(Display);
 
 /// Display text encoding: U+E080..U+E0FF map onto the C canvas icon code
 /// space (single bytes 0x80..0xFF, paired halves form 11x7 icons); all other

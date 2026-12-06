@@ -1,5 +1,5 @@
 //! GPIO8 addressable RGB indicator.
-use crate::drivers::lease::{Lease, check};
+use crate::drivers::lease::{Lease, check, impl_driver_drop};
 use anyhow::Result;
 use esp_idf_svc::sys;
 use std::sync::atomic::AtomicBool;
@@ -12,36 +12,27 @@ pub struct Rgb {
 
 impl Rgb {
     pub fn new() -> Result<Self> {
-        let mut lease = Lease::acquire(&OWNED, "RGB")?;
+        let lease = Lease::acquire(&OWNED, "RGB")?;
         if let Err(err) = check(unsafe { sys::tg_rgb_init() }, "RGB init") {
-            let cleanup = unsafe { sys::tg_rgb_deinit() };
-            if cleanup == sys::ESP_OK || cleanup == sys::ESP_ERR_INVALID_STATE {
-                lease.release();
-            }
+            // C leaves cleanup to `tg_rgb_deinit`; keep the lease unless it can
+            // confirm the channel and encoder are gone.
+            lease.release_if_clean(unsafe { sys::tg_rgb_deinit() });
             return Err(err);
         }
         Ok(Self { lease })
     }
 
     pub fn set(&mut self, r: u8, g: u8, b: u8, brightness: u8) -> Result<()> {
-        self.lease.ensure("RGB")?;
+        self.lease.ensure()?;
         check(unsafe { sys::tg_rgb_set(r, g, b, brightness) }, "RGB set")
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
-        self.lease.ensure("RGB")?;
+        self.lease.ensure()?;
         check(unsafe { sys::tg_rgb_deinit() }, "RGB deinit")?;
         self.lease.release();
         Ok(())
     }
 }
 
-impl Drop for Rgb {
-    fn drop(&mut self) {
-        if self.lease.is_active()
-            && let Err(err) = self.shutdown()
-        {
-            log::error!("{err:#}");
-        }
-    }
-}
+impl_driver_drop!(Rgb);

@@ -79,7 +79,10 @@ mod tests {
     use super::*;
     use crate::command::{Failure, Outcome, SetPower, Store, Work};
     use crate::model::DeviceId;
-    use crate::service::{Op, Pending, Phase, Receipt, Service, decode};
+    use crate::service::Service;
+    use crate::service::decode::decode;
+    use crate::service::peer::Phase;
+    use crate::service::pending::{Op, Pending, Receipt};
     use crate::zigbee_event::{
         Attribute, Event, OnOffError, Payload, Radio, Reporting, Source, Status, Target,
         VALUE_CAPACITY,
@@ -473,6 +476,27 @@ mod tests {
         service.event(attribute(TARGET, IEEE, 7, false));
         service.tick(Some(&mut radio));
         assert_eq!(outcome(&service, "recover"), Outcome::Succeeded);
+    }
+
+    #[test]
+    fn keeps_a_single_setup_request_in_flight() {
+        let _lock = bus::TEST_LOCK.lock().unwrap();
+        let mut radio = FakeRadio::default();
+        let mut service = Service::new(MemoryStore::default());
+        service.status(HEALTHY, &mut radio);
+        add_node(&mut service, TARGET, IEEE);
+
+        let now = Instant::now();
+        service.maintain(&mut radio, now); // peer discovery slot
+        service.maintain(&mut radio, now); // first setup request
+        let first = service.setup.as_ref().unwrap().id;
+        let reads = radio.reads.len();
+
+        // The endpoint stays "due" until the response or the setup timeout
+        // arrives; that must not reissue (and replace) the pending request.
+        service.maintain(&mut radio, now);
+        assert_eq!(service.setup.as_ref().unwrap().id, first);
+        assert_eq!(radio.reads.len(), reads);
     }
 
     #[test]
