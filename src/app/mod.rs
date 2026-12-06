@@ -17,8 +17,8 @@ static MAIN_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 /// Assemble the gateway and run the dual-executor loop. Never returns while
 /// the firmware is healthy.
 pub fn run() -> Result<()> {
-    let hardware = Hardware::probe();
-    hardware.log_system()?;
+    let _hardware = Hardware::probe();
+    let boot_uptime_ms = log_system()?;
 
     let identity = boot_identity();
     info!(
@@ -28,7 +28,7 @@ pub fn run() -> Result<()> {
         identity.boot_counter
     );
 
-    spawn_ui(Ui::new())?;
+    spawn_ui(Ui::new(), boot_uptime_ms)?;
     MAIN_EXECUTOR
         .init(Executor::new())
         .run(|spawner| spawn(spawner, gateway::zigbee::coordinator_service()))
@@ -36,35 +36,39 @@ pub fn run() -> Result<()> {
 
 // Board probes: every peripheral degrades individually, so a missing part
 // never blocks the firmware. The OLED is owned by `ui::Ui` instead.
-pub struct Hardware {
-    pub rgb: Option<rgb::Rgb>,
-    pub button: Option<button::Button>,
+// The handles are pure ownership guards: dropping one shuts its C component
+// down. No task consumes them until the button/power milestones land, so the
+// `_` prefix marks them as held for their lifetime side effect.
+struct Hardware {
+    _rgb: Option<rgb::Rgb>,
+    _button: Option<button::Button>,
 }
 
 impl Hardware {
     /// Probe all board peripherals, degrading each one on failure.
-    pub fn probe() -> Self {
+    fn probe() -> Self {
         Self {
-            rgb: probe_rgb(),
-            button: probe_button(),
+            _rgb: probe_rgb(),
+            _button: probe_button(),
         }
     }
+}
 
-    /// Log chip, reset and heap state once at boot.
-    pub fn log_system(&self) -> anyhow::Result<()> {
-        let system = sys::system_info()?;
-        info!(
-            "Chip model={} revision={} cores={} reset={} heap={} min_heap={} largest={}",
-            system.chip_model,
-            system.revision,
-            system.cores,
-            system.reset_reason,
-            system.free_heap_bytes,
-            system.minimum_free_heap_bytes,
-            system.largest_free_block_bytes
-        );
-        Ok(())
-    }
+/// Log chip, reset and heap state once at boot. Returns the driver-measured
+/// boot uptime so the UI can render a clock without touching `drivers::sys`.
+fn log_system() -> Result<u64> {
+    let system = sys::system_info()?;
+    info!(
+        "Chip model={} revision={} cores={} reset={} heap={} min_heap={} largest={}",
+        system.chip_model,
+        system.revision,
+        system.cores,
+        system.reset_reason,
+        system.free_heap_bytes,
+        system.minimum_free_heap_bytes,
+        system.largest_free_block_bytes
+    );
+    Ok(system.uptime_ms)
 }
 
 fn probe_rgb() -> Option<rgb::Rgb> {
@@ -110,7 +114,7 @@ fn boot_identity() -> identity::Identity {
 
 /// The screen gets its own low-priority executor thread. Without a panel the
 /// firmware keeps running degraded and the thread is never created.
-fn spawn_ui(screen: Option<Ui>) -> Result<()> {
+fn spawn_ui(screen: Option<Ui>, boot_uptime_ms: u64) -> Result<()> {
     let Some(screen) = screen else {
         return Ok(());
     };
@@ -120,7 +124,7 @@ fn spawn_ui(screen: Option<Ui>) -> Result<()> {
         .spawn(move || {
             UI_EXECUTOR
                 .init(Executor::new())
-                .run(|spawner| spawn(spawner, ui::ui_task(screen)))
+                .run(|spawner| spawn(spawner, ui::ui_task(screen, boot_uptime_ms)))
         })?;
     Ok(())
 }

@@ -27,7 +27,9 @@ src/
     bus.rs                UI 最新快照和独立上云队列
     command/              set_power 入口、Store seam 与持久化结果
     identity.rs           gateway_id、boot_counter、boot_id、seq
-    zigbee/               协调器任务 + 纯策略状态机
+    zigbee/               协调器任务 + 策略状态机
+      service.rs          服务编排、状态分发与共享时序表
+      service/            peer / pending / command / setup / decode
   ui/                     展示层：唯一允许写 OLED 的地方
     mod.rs                图标、状态页文本、低优先级 UI 任务
 ```
@@ -39,13 +41,14 @@ Wi-Fi、BLE、SD、电源与温度驱动随 M3–M5 落地时再加回
 
 ```text
 main ──> app ──> gateway ──> drivers
-          └────> ui ──────> drivers (仅 display)
+          └────> ui ──────┬─> gateway::bus (只读快照)
+                         └─> drivers (仅 display)
 ```
 
 - `drivers/` 不依赖 `gateway/`、`ui/`、`app/`。
 - `gateway/` 只能通过 `drivers/` 访问硬件。设备身份与命令模块通过共享的 esp-idf-svc NVS 服务持久化业务数据。
 - `gateway/zigbee` 只依赖两个 seam：`drivers::radio::zigbee_event::Radio` 和 `gateway::command::Store`。策略可在宿主机上用 fake 驱动，不碰 C 或 NVS。
-- `ui/` 只能通过 `drivers/board/display` 拿屏幕，且 `Display` 只由 `Ui::new` 构造。
+- `ui/` 只读 `gateway::bus` 的最新快照和 `gateway::model` 的展示类型，不调用命令入口或服务；屏幕只能通过 `drivers/board/display` 访问，且 `Display` 只由 `Ui::new` 构造。
 - `app/` 可以依赖所有层，但只做装配与生命周期管理。
 
 ## 责任边界与测试落点（2026-11-28）

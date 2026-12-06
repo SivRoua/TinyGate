@@ -4,11 +4,10 @@
 //! status page is fixed-layout: row 0 is the top bar, rows 2 and 4 are the
 //! status pair. `ViewState` is pure text; only `Ui` touches the panel.
 use crate::drivers::board::display::Display;
-use crate::drivers::sys;
 use crate::gateway::bus::{self, UiSnapshot};
 use crate::gateway::model::{Property, Value};
 use anyhow::Result;
-use embassy_time::{Duration, Ticker};
+use embassy_time::{Duration, Instant, Ticker};
 use log::{info, warn};
 use std::fmt;
 
@@ -118,7 +117,7 @@ impl Ui {
 }
 
 #[derive(Default)]
-pub struct ViewState {
+struct ViewState {
     zigbee_ready: bool,
     ble_ready: bool,
     wifi_ready: bool,
@@ -127,7 +126,7 @@ pub struct ViewState {
 }
 
 impl ViewState {
-    pub fn apply(&mut self, snapshot: UiSnapshot) {
+    fn apply(&mut self, snapshot: UiSnapshot) {
         self.zigbee_ready = snapshot.zigbee_ready;
         self.peer = snapshot.peer;
         self.latest = snapshot.latest.map(|(property, value)| {
@@ -140,7 +139,7 @@ impl ViewState {
     }
 
     /// Pure status-page text. `Ui` only applies it to the panel.
-    pub fn lines(&self) -> (Links, String, String) {
+    fn lines(&self) -> (Links, String, String) {
         let links = Links {
             wifi: self.wifi_ready,
             ble: self.ble_ready,
@@ -158,7 +157,7 @@ impl ViewState {
 }
 
 /// Short rendering for the status page (5x7 font: ASCII, no unit glyph).
-pub fn render_value(value: &Value) -> String {
+fn render_value(value: &Value) -> String {
     match value {
         Value::Bool(on) => if *on { "ON" } else { "OFF" }.to_string(),
         Value::Number(value) => format!("{value:.2}"),
@@ -167,8 +166,10 @@ pub fn render_value(value: &Value) -> String {
 }
 
 /// No wall clock exists yet (SNTP is not wired): show uptime, not fake time.
-fn uptime_clock() -> String {
-    let uptime_ms = sys::system_info().map(|info| info.uptime_ms).unwrap_or(0);
+/// `boot_uptime_ms` comes from the composition root so the UI layer only needs
+/// the display driver from `drivers`.
+fn uptime_clock(boot_uptime_ms: u64, started: Instant) -> String {
+    let uptime_ms = boot_uptime_ms.saturating_add(started.elapsed().as_millis());
     let total_seconds = uptime_ms / 1000;
     format!(
         "{:02}:{:02}",
@@ -179,14 +180,20 @@ fn uptime_clock() -> String {
 
 /// Sole screen writer, on its own low-priority executor thread.
 #[embassy_executor::task]
-pub async fn ui_task(mut ui: Ui) {
+pub async fn ui_task(mut ui: Ui, boot_uptime_ms: u64) {
     lower_own_priority();
+    let started = Instant::now();
     let mut state = ViewState::default();
     let mut ticker = Ticker::every(Duration::from_secs(1));
     loop {
         state.apply(bus::ui_snapshot());
         let (links, line1, line2) = state.lines();
-        if let Err(err) = ui.draw(links, &uptime_clock(), &line1, &line2) {
+        if let Err(err) = ui.draw(
+            links,
+            &uptime_clock(boot_uptime_ms, started),
+            &line1,
+            &line2,
+        ) {
             warn!("OLED: {err:#}");
         }
         ticker.next().await;
@@ -195,6 +202,8 @@ pub async fn ui_task(mut ui: Ui) {
 
 fn lower_own_priority() {
     use esp_idf_svc::sys;
+    // SAFETY: both calls run on the UI thread itself; the task handle stays
+    // valid for the duration of the call and is not retained afterwards.
     unsafe {
         let handle = sys::xTaskGetCurrentTaskHandle();
         sys::vTaskPrioritySet(handle, 1);

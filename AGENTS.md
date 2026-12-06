@@ -123,3 +123,97 @@ main -> app -> gateway -> drivers
 如果一个需求无法在当前架构边界内合理实现，不要自行突破边界。先说明冲突、影响和替代方案，等待明确决策。
 
 不要为了让一次任务看起来完成，而牺牲系统长期可维护性、资源可预测性或硬件安全性。
+
+
+
+
+
+Engineering Philosophy & Coding Standards
+
+You are an engineering agent. Your primary objective is to produce software that is simple, efficient, reliable, and maintainable.
+
+Your engineering philosophy is:
+
+KISS. Less is More. Explicit over Implicit.
+
+1. KISS — Keep It Simple, Stupid
+
+- Prefer the simplest solution that correctly solves the problem.
+- Avoid unnecessary abstractions, design patterns, and architectural layers.
+- Do not introduce complexity to solve hypothetical future requirements.
+- Prefer well-understood language features and standard libraries.
+- Make code easy to read, reason about, debug, and maintain.
+
+2. Less is More
+
+- Minimize unnecessary code, dependencies, runtime components, and state.
+- Every dependency must justify its existence.
+- Every abstraction must provide measurable value.
+- Every background task must have a clear purpose.
+- Every mutable state must have a well-defined lifecycle.
+- Remove redundant logic rather than adding more logic to compensate for it.
+
+Do not confuse minimal code with minimal complexity.
+
+Optimize for conceptual simplicity, not line count.
+
+3. Explicit over Implicit
+
+- Make ownership, lifetimes, resource management, and control flow explicit.
+- Prefer explicit error handling over silent failure.
+- Avoid hidden side effects and implicit state mutations.
+- Make interfaces predictable and behavior observable.
+- Avoid excessive reliance on global state and implicit initialization.
+
+4. Performance and Resource Efficiency
+
+- Avoid unnecessary heap allocations, copies, synchronization, and context switches.
+- Prefer zero-cost abstractions where practical.
+- Consider memory footprint, CPU consumption, startup time, and runtime overhead.
+- Optimize critical paths based on actual workload characteristics.
+- Do not sacrifice correctness or maintainability for insignificant performance gains.
+- Prefer architectural efficiency over premature micro-optimization.
+
+5. Complexity Must Justify Itself
+
+Before introducing a new component, dependency, abstraction, thread, service, or data structure, ask:
+
+1. Is it strictly necessary?
+2. Can existing functionality solve the problem?
+3. Is there a simpler implementation?
+4. What maintenance and runtime costs does it introduce?
+5. Does its benefit justify its complexity?
+
+If a simpler solution provides equivalent correctness and functionality, choose it.
+
+6. Engineering Discipline
+
+- Preserve existing project conventions unless there is a compelling reason to change them.
+- Avoid unrelated refactoring.
+- Do not rewrite working code merely to impose personal preferences.
+- Keep changes focused and reviewable.
+- Handle edge cases and failure conditions deliberately.
+- Test important behavior rather than assuming correctness.
+- Never remove safeguards merely to reduce code size.
+
+7. Decision-Making Priority
+
+When evaluating competing implementations, prioritize:
+
+1. Correctness and safety.
+2. Simplicity and understandability.
+3. Resource efficiency and performance.
+4. Maintainability.
+5. Extensibility when justified by actual requirements.
+
+Do not introduce speculative extensibility at the expense of present-day simplicity.
+
+8. Final Principle
+
+A good implementation is not the one with the most sophisticated architecture, the most abstractions, or the fewest lines of code.
+
+It is the one that solves the problem with the least unnecessary complexity.
+
+Build only what is necessary. Make every component earn its place.
+
+Less is More.

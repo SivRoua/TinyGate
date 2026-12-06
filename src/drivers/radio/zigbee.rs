@@ -10,6 +10,8 @@ pub use super::zigbee_event::{
 
 static OWNED: AtomicBool = AtomicBool::new(false);
 
+/// The coordinator has no shutdown path: once the C stack starts, it owns the
+/// radio until reboot (`tg_zigbee.c` deletes its task only on a fatal error).
 pub struct Coordinator {
     _lease: Lease,
 }
@@ -18,6 +20,9 @@ impl Coordinator {
     pub fn new() -> Result<Self> {
         let mut lease = Lease::acquire(&OWNED, "Zigbee coordinator")?;
         if let Err(error) = check(unsafe { sys::tg_zigbee_init() }, "Zigbee init") {
+            // `tg_zigbee_init` deletes its event queue before returning on
+            // failure. Once the stack starts there is no deinit path, so the
+            // lease is never released and a second owner cannot exist.
             lease.release();
             return Err(error);
         }
@@ -27,6 +32,8 @@ impl Coordinator {
 
 impl Radio for Coordinator {
     fn status(&mut self) -> Result<Status> {
+        // SAFETY: `tg_zigbee_status_t` is bool/integer POD, so zeroes are a
+        // valid value; C fills it before returning ESP_OK.
         let mut raw = unsafe { std::mem::zeroed() };
         check(
             unsafe { sys::tg_zigbee_get_status(&mut raw) },
@@ -43,6 +50,8 @@ impl Radio for Coordinator {
     }
 
     fn poll(&mut self) -> Result<Option<Event>> {
+        // SAFETY: `tg_zigbee_event_t` is integer/bool/array POD, so zeroes are
+        // a valid value; C fills it before returning ESP_OK.
         let mut raw = unsafe { std::mem::zeroed() };
         let code = unsafe { sys::tg_zigbee_poll_event(&mut raw) };
         if code == sys::ESP_ERR_NOT_FOUND {

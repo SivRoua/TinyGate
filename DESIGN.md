@@ -152,13 +152,26 @@
 
 - **问题**：Zigbee 的 Rust 侧有 `Service` / `Active` / `Maintenance` / `Transaction` / `Receipt` / `Operation` 六层状态，`mod.rs` 1007 行且测试混在实现里；`app` 用 `Box::leak` 和重复 `thread::Builder` 装配 executor；UI 为固定 21×8 状态页却保留终端式 console/macros；`drivers` 预建了 M3–M5 才用的 Wi-Fi/BLE/SD/电源/温度封装。
 - **新结构**：
-  - `gateway/zigbee/` 只有一个策略状态机 `service.rs`：peer 表、`Pending` 匹配、发现/绑定/上报/轮询、命令回读与恢复都在同一处。`mod.rs` 仅保留 `Coordinator` 任务适配。
+  - `gateway/zigbee/` 只有一个策略状态机 `service.rs`：peer 表、`Pending` 匹配、发现/绑定/上报/轮询、命令回读与恢复都在同一处。`mod.rs` 仅保留 `Coordinator` 任务适配。（2026-12-06 起按关注点拆分为 `service/` 子模块，策略仍只有一个，见同日条目。）
   - `drivers/radio/zigbee_event.rs` 定义 `Radio` seam；`gateway/command/model.rs` 定义 `Store` seam。策略只依赖这两个 trait，宿主测试用 fake radio + 内存 store 驱动真实策略，不碰 C/NVS。
   - `app/mod.rs` 用 `StaticCell<Executor>` 和单一 `spawn` helper；没有 `Box::leak`，UI 线程和主 executor 只装配一次。
   - `ui/mod.rs` 改为固定版式：图标 + `ViewState` 纯文本 + 一次 `Ui::draw`；删除 console/macros。原 console 分页测试随该功能一起移除，不是为通过测试而削弱断言。`gateway/model.rs` 合并原 `device.rs` 与 `event.rs`。
   - 删除主线未使用的 `drivers/net`、BLE、SD、电源、温度封装；按上表在 M3–M5 落地时加回，不预建空模块。
 - **不变**：C ABI、`tg_*` 组件、contracts、命令日志格式与保留规则、Zigbee 发现/上报/回读行为都不变；C 侧文件未改动。
 - **结果**：`src/` 从 41 个文件约 4.2k 行降到 26 个文件约 3.2k 行；宿主测试 13 个全过，`cargo check` 通过。`static_cell` 只用于 executor 静态槽，避免 `Box::leak`，无运行时开销。后续若继续压代码，优先删行为而不是压状态机。
+
+### 2026-12-06 Zigbee 策略按关注点拆分
+
+- **问题**：`gateway/zigbee/service.rs` 约 1.1k 行，peer 表、receipt 匹配、命令执行、端点配置与 ZCL 解码混在一个文件；新增状态需要在无关代码间跳转，评审也难以按关注点阅读。
+- **新结构**：`service.rs` 保留 `Service` 编排、状态分发和共享时序表；按职责拆为：
+  - `service/peer.rs`：`Peer`/`Endpoint`/`Phase`、在线/掉线、地址与端点查找。
+  - `service/pending.rs`：`Op`/`Receipt`/`Pending` 的 TSN 与早到响应匹配。
+  - `service/command.rs`：`CommandJob`、写/回读、恢复、终态与结果持久化重试。
+  - `service/setup.rs`：读/绑定/配置上报/轮询的端点流水线。
+  - `service/decode.rs`：ZCL 属性解码、上报参数与支持的 cluster。
+- **边界不变**：仍只依赖 `Radio` 与 `Store` 两个 seam；宿主测试仍用 fake radio + 内存 store，不碰 C/NVS。子模块用显式 `#[path = "service/*.rs"]` 声明，使固件构建与 `tests/zigbee-host` 的 `#[path]` 包含解析到同一批文件，不复制源码。
+- **不变**：Zigbee 行为、命令日志格式与保留规则、UI 快照与上云队列契约未改；C 侧文件未改动。
+- **验证**：宿主测试 14/14；`cargo check`、`cargo clippy --all-targets`、两个 crate 的 `cargo fmt --check` 通过。上板验证未执行。
 
 
 
