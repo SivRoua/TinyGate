@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 struct fake_sdk fake;
 struct ble_hs_cfg ble_hs_cfg;
@@ -14,10 +15,15 @@ struct fake_task {
 };
 static struct fake_task host;
 static bool locked;
+static struct { struct os_mbuf *om; bool freed; } mbufs[128];
+static unsigned mbuf_slots;
 
 void fake_reset(void)
 {
     assert(!locked && !host.running);
+    for (unsigned i = 0; i < mbuf_slots; ++i) assert(mbufs[i].freed);
+    memset(mbufs, 0, sizeof(mbufs));
+    mbuf_slots = 0;
     fake = (struct fake_sdk){.exit_on_stop = true, .mtu = 23};
     ble_hs_cfg = (struct ble_hs_cfg){0};
     host = (struct fake_task){0};
@@ -134,9 +140,104 @@ int ble_hs_is_enabled(void)
     return fake.host_enabled;
 }
 
+int ble_gatts_count_cfg(const struct ble_gatt_svc_def *svcs)
+{
+    assert(!locked && svcs);
+    ++fake.gatts_count_calls;
+    return fake.gatts_count_error;
+}
+
+int ble_gatts_add_svcs(const struct ble_gatt_svc_def *svcs)
+{
+    assert(!locked && svcs);
+    ++fake.gatts_add_calls;
+    if (!fake.gatts_add_error) fake.registered_svcs = svcs;
+    return fake.gatts_add_error;
+}
+
+int ble_gatts_start(void)
+{
+    assert(!locked && fake.registered_svcs);
+    ++fake.gatts_start_calls;
+    if (!fake.gatts_start_error) {
+        const struct ble_gatt_chr_def *chr = fake.registered_svcs[0].characteristics;
+        for (; chr->uuid; ++chr) if (chr->val_handle) *chr->val_handle = 9;
+    }
+    return fake.gatts_start_error;
+}
+
+int ble_gap_adv_set_fields(const struct ble_hs_adv_fields *fields)
+{
+    assert(!locked && fields && fields->uuids128);
+    ++fake.adv_fields_calls;
+    return fake.adv_fields_error;
+}
+
+int ble_gap_adv_rsp_set_fields(const struct ble_hs_adv_fields *fields)
+{
+    assert(!locked && fields && fields->name);
+    ++fake.adv_rsp_calls;
+    return fake.adv_rsp_error;
+}
+
+int ble_gap_adv_start(uint8_t own, const ble_addr_t *peer, int32_t duration,
+                      const struct ble_gap_adv_params *params, ble_gap_event_fn *cb, void *arg)
+{
+    assert(!locked && own == BLE_OWN_ADDR_PUBLIC && !peer && duration == BLE_HS_FOREVER);
+    assert(params && params->itvl_min == 320 && params->itvl_max == 480);
+    ++fake.adv_start_calls;
+    if (!fake.adv_start_error) fake.adv = (fake_gap_t){cb, arg};
+    return fake.adv_start_error;
+}
+
+int ble_gap_adv_stop(void)
+{
+    assert(!locked);
+    ++fake.adv_stop_calls;
+    return fake.adv_stop_error;
+}
+
+struct os_mbuf *ble_hs_mbuf_from_flat(const void *data, uint16_t len)
+{
+    assert(!locked && data && len && mbuf_slots < 128);
+    struct os_mbuf *om = calloc(1, sizeof(*om));
+    uint8_t *copy = malloc(len);
+    assert(om && copy);
+    memcpy(copy, data, len);
+    om->data = copy;
+    om->length = om->pkt_len = len;
+    mbufs[mbuf_slots].om = om;
+    mbufs[mbuf_slots].freed = false;
+    ++mbuf_slots;
+    ++fake.mbuf_alloc_calls;
+    return om;
+}
+
+void os_mbuf_free_chain(struct os_mbuf *om)
+{
+    assert(!locked && om);
+    unsigned i = mbuf_slots;
+    while (i && (mbufs[i - 1].om != om || mbufs[i - 1].freed)) --i;
+    assert(i);
+    --i;
+    mbufs[i].freed = true;
+    ++fake.mbuf_free_calls;
+    free((void *)om->data);
+    free(om);
+}
+
+int ble_gatts_notify_custom(uint16_t conn, uint16_t handle, struct os_mbuf *om)
+{
+    assert(!locked && conn && handle && om);
+    ++fake.notify_calls;
+    int rc = fake.notify_error;
+    os_mbuf_free_chain(om); /* NimBLE consumes the chain even when it returns an error. */
+    return rc;
+}
+
 void fake_gap_event(fake_gap_t cb, struct ble_gap_event *event)
 {
-    assert(!locked && cb.cb && cb.arg);
+    assert(!locked && cb.cb);
     assert(cb.cb(event, cb.arg) == 0);
 }
 

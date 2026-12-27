@@ -64,7 +64,7 @@ uintptr_t tg_ble_next_token_locked(void)
     return s_last_token == UINTPTR_MAX ? 0 : ++s_last_token;
 }
 
-static void clear_session_locked(bool clear_statistics)
+static void clear_session_locked(bool clear_statistics, bool host_stopped)
 {
     s_status.ready = false;
     s_status.scanning = false;
@@ -72,6 +72,7 @@ static void clear_session_locked(bool clear_statistics)
     s_head = s_count = 0;
     s_complete_pending = s_reset_pending = false;
     tg_gatt_clear_locked(clear_statistics);
+    tg_prov_clear_locked(clear_statistics, host_stopped);
 }
 
 static void on_sync(void)
@@ -88,7 +89,7 @@ static void on_reset(int reason)
 {
     portENTER_CRITICAL(&tg_ble_lock);
     if (s_host == HOST_STARTING || s_host == HOST_RUNNING) {
-        clear_session_locked(false);
+        clear_session_locked(false, false);
         s_status.last_host_error = reason;
         s_reset_reason = reason;
         s_reset_pending = true;
@@ -144,7 +145,7 @@ static void host_task(void *arg)
     nimble_port_run();
     portENTER_CRITICAL(&tg_ble_lock);
     s_run_returned = true;
-    if (s_host == HOST_STARTING || s_host == HOST_RUNNING) clear_session_locked(false);
+    if (s_host == HOST_STARTING || s_host == HOST_RUNNING) clear_session_locked(false, false);
     portEXIT_CRITICAL(&tg_ble_lock);
     /* The owner deletes the parked task after observing it suspended. */
     vTaskSuspend(NULL);
@@ -163,6 +164,9 @@ static esp_err_t release_port(void)
     s_port = PORT_EMPTY;
     s_cleanup_error = ESP_OK;
     s_host = HOST_ABSENT;
+    portENTER_CRITICAL(&tg_ble_lock);
+    tg_prov_clear_locked(true, true);
+    portEXIT_CRITICAL(&tg_ble_lock);
     return ESP_OK;
 }
 
@@ -186,7 +190,7 @@ esp_err_t tg_ble_init(void)
     ble_hs_cfg.reset_cb = on_reset;
     portENTER_CRITICAL(&tg_ble_lock);
     s_status = (tg_ble_status_t){0};
-    clear_session_locked(true);
+    clear_session_locked(true, false);
     s_run_returned = false;
     s_host = HOST_STARTING;
     portEXIT_CRITICAL(&tg_ble_lock);
@@ -197,7 +201,7 @@ esp_err_t tg_ble_init(void)
                                 NIMBLE_CORE) != pdPASS) {
         portENTER_CRITICAL(&tg_ble_lock);
         s_host = HOST_ABSENT;
-        clear_session_locked(false);
+        clear_session_locked(false, false);
         portEXIT_CRITICAL(&tg_ble_lock);
         err = release_port();
         return err == ESP_OK ? ESP_ERR_NO_MEM : err;
@@ -369,7 +373,7 @@ esp_err_t tg_ble_deinit(void)
         portENTER_CRITICAL(&tg_ble_lock);
         s_host = HOST_STOP_PENDING;
         s_status.initialized = false;
-        clear_session_locked(false);
+        clear_session_locked(false, false);
         portEXIT_CRITICAL(&tg_ble_lock);
     }
     if (s_host == HOST_STOP_PENDING) {

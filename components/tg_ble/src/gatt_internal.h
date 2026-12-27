@@ -11,3 +11,4 @@ bool tg_ble_initialized_locked(void);
 uintptr_t tg_ble_next_token_locked(void);
 bool tg_gatt_connecting_locked(void);
 void tg_gatt_clear_locked(bool clear_statistics);
+void tg_prov_clear_locked(bool clear_statistics, bool host_stopped);

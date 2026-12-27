@@ -121,6 +121,8 @@ typedef int ezb_zha_on_off_switch_config_t;
 ezb_af_device_desc_t ezb_af_create_device_desc(void);
 ezb_af_ep_desc_t ezb_zha_create_on_off_switch(uint8_t ep, const ezb_zha_on_off_switch_config_t *config);
 ezb_zcl_cluster_desc_t ezb_zcl_temperature_measurement_create_cluster_desc(const void *config, int role);
+ezb_zcl_cluster_desc_t ezb_zcl_illuminance_measurement_create_cluster_desc(const void *config, int role);
+ezb_zcl_cluster_desc_t ezb_zcl_rel_humidity_measurement_create_cluster_desc(const void *config, int role);
 ezb_err_t ezb_af_endpoint_add_cluster_desc(ezb_af_ep_desc_t ep, ezb_zcl_cluster_desc_t cluster);
 ezb_err_t ezb_af_device_add_endpoint_desc(ezb_af_device_desc_t device, ezb_af_ep_desc_t ep);
 ezb_err_t ezb_af_device_desc_register(ezb_af_device_desc_t device);

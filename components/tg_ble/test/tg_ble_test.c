@@ -588,6 +588,90 @@ static void test_att_write_limits(void)
     end();
 }
 
+static void prov_connect_and_subscribe(uint16_t conn)
+{
+    fake_gap_event(fake.adv, &(struct ble_gap_event){
+        .type = BLE_GAP_EVENT_CONNECT, .connect = {.status = 0, .conn_handle = conn},
+    });
+    fake_gap_event(fake.adv, &(struct ble_gap_event){
+        .type = BLE_GAP_EVENT_SUBSCRIBE,
+        .subscribe = {.attr_handle = 9, .cur_notify = 1},
+    });
+}
+
+static int prov_write(const char *value)
+{
+    assert(fake.registered_svcs);
+    const struct ble_gatt_chr_def *wifi = fake.registered_svcs[0].characteristics;
+    struct os_mbuf om = {
+        .data = (const uint8_t *)value, .length = (uint16_t)strlen(value),
+        .pkt_len = (uint16_t)strlen(value),
+    };
+    struct ble_gatt_access_ctxt ctxt = {.op = BLE_GATT_ACCESS_OP_WRITE_CHR, .om = &om};
+    return wifi->access_cb(1, 2, &ctxt, wifi->arg);
+}
+
+static void test_prov_notify_ownership(void)
+{
+    start();
+    assert(tg_ble_prov_start("TinyGate") == ESP_OK);
+    prov_connect_and_subscribe(22);
+    assert(tg_ble_prov_notify("ok") == ESP_OK);
+    assert(fake.mbuf_alloc_calls == 1 && fake.mbuf_free_calls == 1);
+    fake.notify_error = BLE_HS_ENOTCONN;
+    assert(tg_ble_prov_notify("error") == ESP_FAIL);
+    assert(fake.mbuf_alloc_calls == 2 && fake.mbuf_free_calls == 2);
+    fake.notify_error = 0;
+    assert(tg_ble_prov_stop() == ESP_OK);
+    end();
+}
+
+static void test_prov_reset_and_reuse(void)
+{
+    start();
+    assert(tg_ble_prov_start("TinyGate") == ESP_OK);
+    unsigned adds = fake.gatts_add_calls;
+    prov_connect_and_subscribe(23);
+    assert(prov_write("queued") == 0);
+    tg_ble_prov_status_t prov;
+    assert(tg_ble_prov_status(&prov) == ESP_OK && prov.connected && prov.subscribed);
+    reset_host();
+    assert(tg_ble_prov_status(&prov) == ESP_OK);
+    assert(!prov.advertising && !prov.connected && !prov.subscribed && prov.connection == 0);
+    tg_ble_prov_event_t event;
+    assert(tg_ble_prov_poll(&event) == ESP_ERR_NOT_FOUND);
+    ble_hs_cfg.sync_cb();
+    assert(tg_ble_prov_start("TinyGate") == ESP_OK);
+    assert(fake.gatts_add_calls == adds);
+    assert(tg_ble_prov_stop() == ESP_OK);
+    assert(tg_ble_prov_start("TinyGate") == ESP_OK);
+    assert(fake.gatts_add_calls == adds);
+    assert(tg_ble_prov_stop() == ESP_OK);
+    end();
+}
+
+static void test_prov_start_failure_and_statistics_reset(void)
+{
+    start();
+    fake.adv_start_error = BLE_HS_ENOTCONN;
+    assert(tg_ble_prov_start("TinyGate") == ESP_FAIL);
+    tg_ble_prov_status_t prov;
+    assert(tg_ble_prov_status(&prov) == ESP_OK && !prov.advertising);
+    fake.adv_start_error = 0;
+    assert(tg_ble_prov_start("TinyGate") == ESP_OK);
+    assert(fake.gatts_add_calls == 1);
+    for (unsigned i = 0; i < 9; ++i) assert(prov_write("x") == 0);
+    assert(tg_ble_prov_status(&prov) == ESP_OK && prov.dropped_events == 1);
+    assert(tg_ble_prov_stop() == ESP_OK);
+    end();
+    assert(tg_ble_prov_status(&prov) == ESP_OK && prov.dropped_events == 0);
+    start();
+    assert(tg_ble_prov_start("TinyGate") == ESP_OK);
+    assert(fake.gatts_count_calls == 1 && fake.gatts_add_calls == 1);
+    assert(tg_ble_prov_stop() == ESP_OK);
+    end();
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2) {
@@ -606,6 +690,9 @@ int main(int argc, char **argv)
     test_submission_and_discovery();
     test_gatt_reads();
     test_att_write_limits();
+    test_prov_notify_ownership();
+    test_prov_reset_and_reuse();
+    test_prov_start_failure_and_statistics_reset();
     puts("tg_ble host tests passed");
     return 0;
 }

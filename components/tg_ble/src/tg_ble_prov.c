@@ -31,6 +31,8 @@ typedef struct {
 static bool s_active;
 static bool s_connected;
 static bool s_subscribed;
+static bool s_services_added;
+static bool s_services_started;
 static uint16_t s_conn;
 static uint16_t s_status_handle;
 static char s_name[24];
@@ -38,6 +40,22 @@ static uint32_t s_dropped;
 static int32_t s_last_error;
 static prov_event_t s_events[PROV_EVENT_CAPACITY];
 static unsigned s_head, s_count;
+
+void tg_prov_clear_locked(bool clear_statistics, bool host_stopped)
+{
+    s_active = false;
+    s_connected = false;
+    s_subscribed = false;
+    s_conn = 0;
+    s_head = s_count = 0;
+    s_last_error = 0;
+    if (clear_statistics) s_dropped = 0;
+    if (host_stopped) {
+        s_services_added = false;
+        s_services_started = false;
+        s_status_handle = 0;
+    }
+}
 
 /* 128-bit UUIDs from contracts/provisioning.md, little-endian on air. */
 static const ble_uuid128_t s_svc_uuid = BLE_UUID128_INIT(
@@ -187,7 +205,9 @@ static void start_advertising(void)
     fields.uuids128_is_complete = 1;
     int rc = ble_gap_adv_set_fields(&fields);
     if (rc) {
+        portENTER_CRITICAL(&tg_ble_lock);
         s_last_error = rc;
+        portEXIT_CRITICAL(&tg_ble_lock);
         return;
     }
 
@@ -197,7 +217,9 @@ static void start_advertising(void)
     response.name_is_complete = 1;
     rc = ble_gap_adv_rsp_set_fields(&response);
     if (rc) {
+        portENTER_CRITICAL(&tg_ble_lock);
         s_last_error = rc;
+        portEXIT_CRITICAL(&tg_ble_lock);
         return;
     }
 
@@ -211,18 +233,19 @@ static void start_advertising(void)
     rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER, &params,
                            prov_gap, NULL);
     if (rc && rc != BLE_HS_EALREADY) {
+        portENTER_CRITICAL(&tg_ble_lock);
         s_last_error = rc;
+        portEXIT_CRITICAL(&tg_ble_lock);
     }
 }
 
 esp_err_t tg_ble_prov_start(const char *name)
 {
     if (!name || !*name || strlen(name) >= sizeof(s_name)) return ESP_ERR_INVALID_ARG;
-    if (!ble_hs_is_enabled()) return ESP_ERR_INVALID_STATE;
-
     esp_err_t err = ESP_OK;
+    bool services_added, services_started;
     portENTER_CRITICAL(&tg_ble_lock);
-    if (s_active) {
+    if (!tg_ble_ready_locked() || s_active) {
         err = ESP_ERR_INVALID_STATE;
     } else {
         s_active = true;
@@ -230,17 +253,35 @@ esp_err_t tg_ble_prov_start(const char *name)
         s_subscribed = false;
         s_conn = 0;
         s_head = s_count = 0;
-        s_dropped = 0;
         s_last_error = 0;
         snprintf(s_name, sizeof(s_name), "%s", name);
     }
+    services_added = s_services_added;
+    services_started = s_services_started;
     portEXIT_CRITICAL(&tg_ble_lock);
     if (err != ESP_OK) return err;
 
-    int rc = ble_gatts_count_cfg(s_svcs);
-    if (!rc) rc = ble_gatts_add_svcs(s_svcs);
-    if (!rc) rc = ble_gatts_start();
-    if (rc == BLE_HS_EALREADY) rc = 0;
+    int rc = 0;
+    if (!services_added) {
+        rc = ble_gatts_count_cfg(s_svcs);
+        if (!rc) {
+            rc = ble_gatts_add_svcs(s_svcs);
+            if (!rc) {
+                portENTER_CRITICAL(&tg_ble_lock);
+                s_services_added = true;
+                portEXIT_CRITICAL(&tg_ble_lock);
+            }
+        }
+    }
+    if (!rc && !services_started) {
+        rc = ble_gatts_start();
+        if (rc == BLE_HS_EALREADY) rc = 0;
+        if (!rc) {
+            portENTER_CRITICAL(&tg_ble_lock);
+            s_services_started = true;
+            portEXIT_CRITICAL(&tg_ble_lock);
+        }
+    }
     if (rc) {
         portENTER_CRITICAL(&tg_ble_lock);
         s_active = false;
@@ -248,9 +289,13 @@ esp_err_t tg_ble_prov_start(const char *name)
         portEXIT_CRITICAL(&tg_ble_lock);
         return ESP_FAIL;
     }
+    portENTER_CRITICAL(&tg_ble_lock);
+    s_last_error = 0;
+    portEXIT_CRITICAL(&tg_ble_lock);
     start_advertising();
     portENTER_CRITICAL(&tg_ble_lock);
     rc = s_last_error;
+    if (rc) s_active = false;
     portEXIT_CRITICAL(&tg_ble_lock);
     return rc ? ESP_FAIL : ESP_OK;
 }
@@ -324,6 +369,6 @@ esp_err_t tg_ble_prov_notify(const char *text)
     struct os_mbuf *om = ble_hs_mbuf_from_flat(text, len);
     if (!om) return ESP_ERR_NO_MEM;
     int rc = ble_gatts_notify_custom(conn, handle, om);
-    if (rc) os_mbuf_free_chain(om);
+    /* ESP-IDF v6.1 NimBLE consumes the mbuf on both success and error. */
     return rc ? ESP_FAIL : ESP_OK;
 }
