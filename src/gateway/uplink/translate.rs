@@ -26,7 +26,7 @@ impl EventIdentity {
 fn value_json(value: Value) -> Option<Json> {
     match value {
         Value::Bool(on) => Some(Json::Bool(on)),
-        Value::Number(number) => serde_json::Number::from_f64(f64::from(number)).map(Json::Number),
+        Value::Number(number) => serde_json::Number::from_f64((f64::from(number) * 100.0).round() / 100.0).map(Json::Number),
         Value::Text(text) => Some(Json::String(text.to_string())),
     }
 }

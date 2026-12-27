@@ -70,6 +70,23 @@ pub fn acknowledge(result: &ResultEvent) -> anyhow::Result<()> {
         .acknowledge(result)
 }
 
+/// Acknowledge pending results of locally-originated commands (`expires_at_ms.is_none()`,
+/// i.e. LAN HTTP or local automation rules) so their NVS journal slots recycle cleanly
+/// without being published as bogus Cloud MQTT `command_results`.
+pub fn acknowledge_local_results() -> usize {
+    let local: Vec<ResultEvent> = pending_results()
+        .into_iter()
+        .filter(|result| result.command.expires_at_ms.is_none())
+        .collect();
+    let mut acked = 0usize;
+    for result in &local {
+        if acknowledge(result).is_ok() {
+            acked += 1;
+        }
+    }
+    acked
+}
+
 /// Production adapter for [`Store`]. The journal stays behind its own mutex so
 /// ingress and the access service never share a mutable borrow.
 pub struct GlobalStore(Protocol);

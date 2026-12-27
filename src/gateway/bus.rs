@@ -1,15 +1,46 @@
-//! UI reads a snapshot. Uplink receives an independent, bounded observation feed.
+//! UI reads a snapshot. Uplink and local rules receive independent, bounded feeds.
 //! Command delivery uses the durable command journal, separate from telemetry.
 use crate::gateway::model::{GatewayEvent, Property, Value};
 use core::cell::Cell;
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_sync::channel::{Channel, Receiver};
+use embassy_time::Instant;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const CAPACITY: usize = 32;
+pub const RULES_CAPACITY: usize = 16;
 /// Number of per-property readouts the UI can show at once (rows 4..=7).
-pub const LATEST_SLOTS: usize = 4;
+pub const LATEST_SLOTS: usize = 5;
 pub type UplinkReceiver = Receiver<'static, CriticalSectionRawMutex, GatewayEvent, CAPACITY>;
+pub type RulesReceiver = Receiver<'static, CriticalSectionRawMutex, GatewayEvent, RULES_CAPACITY>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UiPage {
+    #[default]
+    Overview,
+    Network,
+    Storage,
+}
+
+impl UiPage {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Overview => Self::Network,
+            Self::Network => Self::Storage,
+            Self::Storage => Self::Overview,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PowerUiState {
+    #[default]
+    Unavailable,
+    Unarmed,
+    Armed,
+    MainsLost,
+    SafeOff,
+}
 
 #[derive(Clone, Copy)]
 pub struct UiSnapshot {
@@ -20,12 +51,33 @@ pub struct UiSnapshot {
     pub ble_ready: bool,
     /// SNTP has completed at least one successful sync; the wall clock is valid.
     pub time_synced: bool,
+    /// Cloud MQTT uplink session is connected.
+    pub mqtt_ready: bool,
+    /// Current IPv4 station address when online.
+    pub ip: Option<[u8; 4]>,
     pub peer: Option<(u16, bool)>,
     /// Latest value per property; one OLED row each so several sensors can be
     /// visible at the same time instead of overwriting a single line.
     pub latest: [Option<(Property, Value)>; LATEST_SLOTS],
     /// The provisioning QR owns the panel while this is true.
     pub provisioning_active: bool,
+    /// Active OLED page cycled by short-pressing the physical button.
+    pub page: UiPage,
+    /// SD card & local automation rule status shown on the Storage page.
+    pub sd_mounted: bool,
+    pub sd_mib: u32,
+    pub rule_count: u8,
+    pub rules_fired: u32,
+    pub offline_pending_bytes: u32,
+    pub offline_replayed: u32,
+    /// Supercapacitor mains-loss monitor state.
+    pub power_state: PowerUiState,
+    /// ESP32-C6 internal die temperature (Celsius) and free heap (KiB).
+    pub soc_temp_c: Option<f32>,
+    pub free_heap_kb: u32,
+    /// Transient status banner (e.g. `ZB JOIN OPEN 60S`) and its expiry tick.
+    pub banner: Option<&'static str>,
+    pub banner_until_ms: u64,
 }
 
 impl Default for UiSnapshot {
@@ -35,9 +87,23 @@ impl Default for UiSnapshot {
             wifi_ready: false,
             ble_ready: false,
             time_synced: false,
+            mqtt_ready: false,
+            ip: None,
             peer: None,
             latest: [None; LATEST_SLOTS],
             provisioning_active: false,
+            page: UiPage::Overview,
+            sd_mounted: false,
+            sd_mib: 0,
+            rule_count: 0,
+            rules_fired: 0,
+            offline_pending_bytes: 0,
+            offline_replayed: 0,
+            power_state: PowerUiState::Unavailable,
+            soc_temp_c: None,
+            free_heap_kb: 0,
+            banner: None,
+            banner_until_ms: 0,
         }
     }
 }
@@ -47,12 +113,28 @@ static UI: Mutex<CriticalSectionRawMutex, Cell<UiSnapshot>> = Mutex::new(Cell::n
     wifi_ready: false,
     ble_ready: false,
     time_synced: false,
+    mqtt_ready: false,
+    ip: None,
     peer: None,
     latest: [None; LATEST_SLOTS],
     provisioning_active: false,
+    page: UiPage::Overview,
+    sd_mounted: false,
+    sd_mib: 0,
+    rule_count: 0,
+    rules_fired: 0,
+    offline_pending_bytes: 0,
+    offline_replayed: 0,
+    power_state: PowerUiState::Unavailable,
+    soc_temp_c: None,
+    free_heap_kb: 0,
+    banner: None,
+    banner_until_ms: 0,
 }));
 static UPLINK: Channel<CriticalSectionRawMutex, GatewayEvent, CAPACITY> = Channel::new();
 static UPLINK_DROPPED: AtomicU32 = AtomicU32::new(0);
+static RULES: Channel<CriticalSectionRawMutex, GatewayEvent, RULES_CAPACITY> = Channel::new();
+static RULES_DROPPED: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -82,7 +164,6 @@ pub(crate) fn publish(event: GatewayEvent) {
                     None => match state.latest.iter().position(|entry| entry.is_none()) {
                         Some(index) => index,
                         None => {
-                            // All slots taken: drop the oldest readout.
                             state.latest.rotate_left(1);
                             LATEST_SLOTS - 1
                         }
@@ -96,20 +177,52 @@ pub(crate) fn publish(event: GatewayEvent) {
     if UPLINK.try_send(event).is_err() {
         UPLINK_DROPPED.fetch_add(1, Ordering::Relaxed);
     }
+    if RULES.try_send(event).is_err() {
+        RULES_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 pub fn ui_snapshot() -> UiSnapshot {
     UI.lock(Cell::get)
 }
 
-/// The provisioning service toggles this when the QR view starts or finishes.
 pub fn set_provisioning_active(active: bool) {
     update(|state| state.provisioning_active = active);
 }
 
-/// Connection indicators and wall-clock validity for the status page.
+pub fn toggle_provisioning_qr() -> bool {
+    let mut next = false;
+    update(|state| {
+        state.provisioning_active = !state.provisioning_active;
+        next = state.provisioning_active;
+    });
+    next
+}
+
+pub fn next_ui_page() -> UiPage {
+    let mut page = UiPage::Overview;
+    update(|state| {
+        if state.provisioning_active {
+            state.provisioning_active = false;
+            state.page = UiPage::Overview;
+        } else {
+            state.page = state.page.next();
+        }
+        page = state.page;
+    });
+    page
+}
+
 pub fn set_wifi_ready(ready: bool) {
     update(|state| state.wifi_ready = ready);
+}
+
+pub fn set_ip(ip: Option<[u8; 4]>) {
+    update(|state| state.ip = ip);
+}
+
+pub fn set_mqtt_ready(ready: bool) {
+    update(|state| state.mqtt_ready = ready);
 }
 
 pub fn set_ble_ready(ready: bool) {
@@ -118,6 +231,43 @@ pub fn set_ble_ready(ready: bool) {
 
 pub fn set_time_synced(synced: bool) {
     update(|state| state.time_synced = synced);
+}
+
+pub fn set_power_ui(power_state: PowerUiState) {
+    update(|state| state.power_state = power_state);
+}
+
+pub fn set_board_health(soc_temp_c: Option<f32>, free_heap_kb: u32) {
+    update(|state| {
+        state.soc_temp_c = soc_temp_c;
+        state.free_heap_kb = free_heap_kb;
+    });
+}
+
+pub fn set_storage_ui(
+    sd_mounted: bool,
+    sd_mib: u32,
+    rule_count: u8,
+    rules_fired: u32,
+    offline_pending_bytes: u32,
+    offline_replayed: u32,
+) {
+    update(|state| {
+        state.sd_mounted = sd_mounted;
+        state.sd_mib = sd_mib;
+        state.rule_count = rule_count;
+        state.rules_fired = rules_fired;
+        state.offline_pending_bytes = offline_pending_bytes;
+        state.offline_replayed = offline_replayed;
+    });
+}
+
+pub fn set_ui_banner(text: &'static str, duration_ms: u64) {
+    let until = Instant::now().as_millis().saturating_add(duration_ms);
+    update(|state| {
+        state.banner = Some(text);
+        state.banner_until_ms = until;
+    });
 }
 
 fn update(change: impl FnOnce(&mut UiSnapshot)) {
@@ -137,6 +287,16 @@ pub fn uplink_dropped() -> u32 {
     UPLINK_DROPPED.load(Ordering::Relaxed)
 }
 
+/// Intended for the single local-rules task. A slow rule consumer drops new
+/// observations without stalling UI snapshots or cloud uplink.
+pub fn rules_receiver() -> RulesReceiver {
+    RULES.receiver()
+}
+
+pub fn rules_dropped() -> u32 {
+    RULES_DROPPED.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,27 +306,26 @@ mod tests {
         let _lock = TEST_LOCK.lock().unwrap();
         let receiver = uplink_receiver();
         while receiver.try_receive().is_ok() {}
-        let before = uplink_dropped();
-        let device = crate::gateway::model::DeviceId::from_ieee([0x5a; 8]).unwrap();
-        for index in 0..=(CAPACITY + 1) {
+        let before_drops = uplink_dropped();
+
+        for i in 0..(CAPACITY + 4) {
             publish(GatewayEvent::Property {
-                device,
+                device: crate::gateway::model::DeviceId::from_ieee([1, 2, 3, 4, 5, 6, 7, 8])
+                    .unwrap(),
                 endpoint: 1,
                 property: crate::gateway::model::TEMPERATURE,
-                value: Value::Number(index as f32),
+                value: Value::Number(20.0 + i as f32),
             });
         }
+
+        assert!(uplink_dropped() >= before_drops + 4);
         assert_eq!(
             ui_snapshot().latest[0],
             Some((
                 crate::gateway::model::TEMPERATURE,
-                Value::Number((CAPACITY + 1) as f32)
+                Value::Number(20.0 + (CAPACITY + 3) as f32)
             ))
         );
-        assert!(uplink_dropped().wrapping_sub(before) >= 2);
-        assert!(matches!(
-            receiver.try_receive(),
-            Ok(GatewayEvent::Property { .. })
-        ));
+        while receiver.try_receive().is_ok() {}
     }
 }

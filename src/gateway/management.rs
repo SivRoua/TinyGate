@@ -5,7 +5,7 @@
 //! identity, network state, Zigbee readiness and the latest dynamic property
 //! values observed on the bus.
 use crate::gateway::command::Command;
-use crate::gateway::model::{DeviceId, GatewayEvent, Property, Value};
+use crate::gateway::model::{BRIGHTNESS, DeviceId, GatewayEvent, HUMIDITY, ILLUMINANCE, POWER, Property, TEMPERATURE, Value};
 use serde::Serialize;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -93,7 +93,7 @@ impl From<Value> for SnapshotValue {
     fn from(value: Value) -> Self {
         match value {
             Value::Bool(on) => Self::Bool(on),
-            Value::Number(number) if number.is_finite() => Self::Number(f64::from(number)),
+            Value::Number(number) if number.is_finite() => Self::Number((f64::from(number) * 100.0).round() / 100.0),
             Value::Number(_) => Self::Text("NaN".to_string()),
             Value::Text(text) => Self::Text(text.to_string()),
         }
@@ -148,6 +148,10 @@ pub struct ManagementState {
     ip: Option<[u8; 4]>,
     wifi_connected: bool,
     zigbee_ready: bool,
+    mqtt_connected: bool,
+    power_state: &'static str,
+    soc_temp_c: Option<f32>,
+    free_heap_bytes: Option<u32>,
     devices: BTreeMap<String, DeviceSnapshot>,
 }
 
@@ -158,6 +162,10 @@ impl ManagementState {
             ip: None,
             wifi_connected: false,
             zigbee_ready: false,
+            mqtt_connected: false,
+            power_state: "unavailable",
+            soc_temp_c: None,
+            free_heap_bytes: None,
             devices: BTreeMap::new(),
         }
     }
@@ -173,6 +181,19 @@ impl ManagementState {
     pub fn set_network(&mut self, has_ip: bool, ip: [u8; 4]) {
         self.wifi_connected = has_ip;
         self.ip = has_ip.then_some(ip);
+    }
+
+    pub fn set_mqtt_connected(&mut self, connected: bool) {
+        self.mqtt_connected = connected;
+    }
+
+    pub fn set_power_state(&mut self, state: &'static str) {
+        self.power_state = state;
+    }
+
+    pub fn set_board_health(&mut self, soc_temp_c: Option<f32>, free_heap_bytes: Option<u32>) {
+        self.soc_temp_c = soc_temp_c;
+        self.free_heap_bytes = free_heap_bytes;
     }
 
     pub fn apply_event(&mut self, event: GatewayEvent) {
@@ -216,6 +237,46 @@ impl ManagementState {
         }
     }
 
+    /// Build fresh live `PeerPresence` + `Property` events representing every
+    /// device currently known to the gateway, used to resync cloud state on
+    /// MQTT (re)connect after offline spooling.
+    pub fn live_snapshot_events(&self) -> Vec<GatewayEvent> {
+        let mut events = Vec::new();
+        for device in self.devices.values() {
+            let Ok(device_id) = device.device_id.parse::<DeviceId>() else {
+                continue;
+            };
+            events.push(GatewayEvent::PeerPresence {
+                device: device_id,
+                address: 0,
+                online: device.online,
+            });
+            if !device.online {
+                continue;
+            }
+            for (ep_str, ep) in &device.endpoints {
+                let Ok(endpoint) = ep_str.parse::<u8>() else {
+                    continue;
+                };
+                for (prop_name, snap) in &ep.properties {
+                    let Some(property) = property_by_name(prop_name) else {
+                        continue;
+                    };
+                    let Some(value) = json_to_value(&snap.value) else {
+                        continue;
+                    };
+                    events.push(GatewayEvent::Property {
+                        device: device_id,
+                        endpoint,
+                        property,
+                        value,
+                    });
+                }
+            }
+        }
+        events
+    }
+
     pub fn info_json(&self) -> Json {
         json!({
             "schema_version": SCHEMA_VERSION,
@@ -229,6 +290,10 @@ impl ManagementState {
             "ip": self.ip.map(ipv4_string),
             "port": self.info.port,
             "zigbee_ready": self.zigbee_ready,
+            "mqtt_connected": self.mqtt_connected,
+            "power_state": self.power_state,
+            "soc_temp_c": self.soc_temp_c.map(|t| (f64::from(t) * 10.0).round() / 10.0),
+            "free_heap_bytes": self.free_heap_bytes,
             "device_count": self.devices.len(),
         })
     }
@@ -277,6 +342,34 @@ pub fn devices_json() -> Option<Json> {
 
 pub fn ip() -> Option<[u8; 4]> {
     with_state(ManagementState::ip).flatten()
+}
+
+pub fn live_snapshot_events() -> Vec<GatewayEvent> {
+    STATE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .as_ref()
+        .map(ManagementState::live_snapshot_events)
+        .unwrap_or_default()
+}
+
+fn property_by_name(name: &str) -> Option<Property> {
+    match name {
+        "temperature" => Some(TEMPERATURE),
+        "humidity" => Some(HUMIDITY),
+        "illuminance" => Some(ILLUMINANCE),
+        "power" => Some(POWER),
+        "brightness" => Some(BRIGHTNESS),
+        _ => None,
+    }
+}
+
+fn json_to_value(value: &SnapshotValue) -> Option<Value> {
+    match value {
+        SnapshotValue::Bool(on) => Some(Value::Bool(*on)),
+        SnapshotValue::Number(num) => Some(Value::Number(*num as f32)),
+        SnapshotValue::Text(_) => None,
+    }
 }
 
 pub fn gateway_id() -> Option<String> {

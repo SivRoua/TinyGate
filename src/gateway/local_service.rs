@@ -8,7 +8,7 @@ use crate::drivers::radio::wifi;
 use crate::drivers::sys::unix_seconds;
 use crate::gateway::command::{self, SubmitError};
 use crate::gateway::management::{self, GatewayInfo};
-use crate::gateway::{bus, mdns, uplink};
+use crate::gateway::{bus, mdns, storage, uplink};
 use embassy_time::{Duration, Ticker};
 use log::{info, warn};
 use serde_json::json;
@@ -37,6 +37,7 @@ pub async fn local_service_task(info: GatewayInfo) {
 
         let (has_ip, ip) = wifi::status();
         management::update(|state| state.set_network(has_ip, ip));
+        bus::set_ip(has_ip.then_some(ip));
         if has_ip && !started {
             started = true;
             let gateway_id = management::gateway_id().unwrap_or_default();
@@ -159,11 +160,22 @@ fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
             ),
         },
         ("POST", "/api/v1/commands") => handle_command(stream, body),
+        ("GET", "/api/v1/rules") => write_json(stream, 200, &storage::rules_status_json()),
+        ("PUT", "/api/v1/rules") => handle_put_rules(stream, body),
+        ("POST", "/api/v1/zigbee/permit_join") => {
+            crate::gateway::zigbee::request_permit_join();
+            crate::gateway::bus::set_ui_banner("ZB JOIN OPEN 60S", 4_000);
+            write_json(
+                stream,
+                202,
+                &json!({"status": "permit_join_requested", "duration_s": 60}),
+            )
+        }
         ("OPTIONS", _) => {
             write_response(stream, 204, "text/plain", b"")?;
             Ok(())
         }
-        (_, "/api/v1/info" | "/api/v1/devices" | "/api/v1/commands") => write_json(
+        (_, "/api/v1/info" | "/api/v1/devices" | "/api/v1/commands" | "/api/v1/rules" | "/api/v1/zigbee/permit_join") => write_json(
             stream,
             405,
             &json!({"error": {"code": "METHOD_NOT_ALLOWED", "message": "method not allowed"}}),
@@ -225,6 +237,51 @@ fn handle_command(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
             stream,
             503,
             &json!({"error": {"code": "UNAVAILABLE", "message": "command storage unavailable"}}),
+        ),
+    }
+}
+
+fn handle_put_rules(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+    let raw_toml = match std::str::from_utf8(body) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            return write_json(
+                stream,
+                400,
+                &json!({"error": {"code": "INVALID_ARGUMENT", "message": "rules body must be valid UTF-8 TOML"}}),
+            );
+        }
+    };
+    match storage::update_rules_toml(raw_toml) {
+        Ok(result) => write_json(
+            stream,
+            200,
+            &json!({
+                "status": "ok",
+                "persisted": result.persisted,
+                "rule_count": result.rule_count,
+                "warning": result.warning,
+            }),
+        ),
+        Err(storage::UpdateError::InvalidRules(message)) => write_json(
+            stream,
+            400,
+            &json!({"error": {"code": "INVALID_ARGUMENT", "message": message}}),
+        ),
+        Err(storage::UpdateError::Busy) => write_json(
+            stream,
+            409,
+            &json!({"error": {"code": "BUSY", "message": "another rules update is in progress"}}),
+        ),
+        Err(storage::UpdateError::Storage(message)) => write_json(
+            stream,
+            503,
+            &json!({"error": {"code": "STORAGE_ERROR", "message": message}}),
+        ),
+        Err(storage::UpdateError::Timeout) => write_json(
+            stream,
+            503,
+            &json!({"error": {"code": "UNAVAILABLE", "message": "rules service timed out"}}),
         ),
     }
 }

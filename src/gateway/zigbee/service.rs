@@ -104,6 +104,13 @@ impl<S: Store> Service<S> {
         }
     }
 
+    /// Re-open the Zigbee `permit_join` window on demand (e.g. button double-click).
+    pub fn reopen_join(&mut self) {
+        self.join_opened = false;
+        self.join_attempts = 0;
+        self.join_retry = Instant::now();
+    }
+
     pub fn status(&mut self, status: Status, radio: &mut dyn Radio) {
         if self.ready != status.ready {
             self.ready = status.ready;

@@ -10,6 +10,13 @@ use crate::drivers::radio::zigbee::{Coordinator, Radio};
 use crate::gateway::command::GlobalStore;
 use embassy_time::Timer;
 use log::warn;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static REOPEN_JOIN: AtomicBool = AtomicBool::new(false);
+
+pub fn request_permit_join() {
+    REOPEN_JOIN.store(true, Ordering::Release);
+}
 use service::{EVENTS_PER_TICK, TICK};
 
 #[embassy_executor::task]
@@ -19,6 +26,9 @@ pub async fn coordinator_service() {
         .ok();
     let mut service = Service::new(GlobalStore::zigbee());
     loop {
+        if REOPEN_JOIN.swap(false, Ordering::AcqRel) {
+            service.reopen_join();
+        }
         if let Some(radio) = radio.as_mut() {
             match radio.status() {
                 Ok(status) => service.status(status, radio),

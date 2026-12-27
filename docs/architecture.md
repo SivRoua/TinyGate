@@ -112,11 +112,11 @@ C 事件队列 ──> Zigbee 服务 ──> GatewayEvent ──┬─> UI 最�
 
 | 里程碑 | 能力 | 代码落点 | 状态 |
 | --- | --- | --- | --- |
-| M1 | Zigbee 接入观察、身份、UI 状态页 | `gateway/zigbee/`、`gateway/identity.rs`、`ui/` | Implemented；Host Tested；Hardware Verified 待上板 |
-| M2 | Zigbee `set_power`、回读确认、命令去重与结果交付 | `gateway/command/`、`gateway/zigbee/` | Implemented；Host Tested；Hardware Verified 待上板 |
-| M3 | Wi-Fi + MQTT 上云：events/status/commands/results、心跳、断网补传 | `gateway/uplink/`（Wi-Fi 走现有 `drivers/radio/wifi.rs`） | In Progress：events/status/commands/command_results、LWT/心跳、TLS 已实现；本地 Mosquitto + Go 后端与远端 8883 实机验证，持久离线补传待做 |
-| M4 | SD 上的 `rules.toml` 本地 TCA、离线队列持久化 | `gateway/rules/`、`gateway/storage/`、`drivers/board/sdcard.rs`（届时新增） | Planned |
-| M5 | BLE 控制器亮度命令 | `gateway/ble_command.rs`、`gateway/provisioning_service.rs`、`drivers/radio/ble_provision.rs` | Implemented；Host Tested；Hardware Verified 待上板 |
-| 贯穿 | 掉电保持：mains-loss 检测 + 快速保存窗口、按键交互、配网 | `gateway/power.rs`、`ui/`、`drivers/board/power.rs`（届时新增） | Planned |
+| M1 | Zigbee 接入观察、身份、UI 状态页 | `gateway/zigbee/`、`gateway/identity.rs`、`ui/` | Hardware Verified（C6 主板 + C6 温湿光照节点联调通过） |
+| M2 | Zigbee `set_power`、回读确认、命令去重与结果交付 | `gateway/command/`、`gateway/zigbee/` | Hardware Verified（LAN 与 Cloud MQTT 双向控制 C6 副板 On/Off `0x0006` 实机回读通过） |
+| M3 | Wi-Fi + MQTT 上云：events/status/commands/results、心跳、断网补传、重连在线同步 | `gateway/uplink/`、`drivers/radio/wifi.rs` | Hardware Verified（含断网 TF 卡缓存、冷重启回放 `replayed: true` 与压缩归零；待切回正式云端 8883 TLS 最终验收） |
+| M4 | SD 上的 `rules.toml` 本地 TCA、离线队列持久化 | `gateway/rules/`、`gateway/storage/`、`drivers/board/sdcard.rs` | Hardware Verified（4 GB FAT32 TF 卡冷启动加载、光照触发自动调光与断网续传实机通过） |
+| M5 | BLE 控制器亮度命令 | `gateway/ble_command.rs`、`gateway/provisioning_service.rs`、`drivers/radio/ble_provision.rs` | Hardware Verified（ESP32-S3 BLE LED 控制器局域网/云端/规则联动实机通过） |
+| 贯穿 | 掉电保持、物理按键交互、3 页 OLED、Board3 绿灯、芯片温度、配网 | `gateway/power*.rs`、`gateway/button_service.rs`、`ui/`、`drivers/board/{power,button,led,temperature}.rs` | Implemented & Host Tested；上电初始化/防误关机/OLED/绿灯/芯片温度已实机验证；SW1 物理按压与外电 5V 拔电保持窗口待实机物理标定 |
 
 未落地的能力只在文档中占位，不在 `src/` 里建空模块；实现时按上表落点新增目录。

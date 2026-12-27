@@ -17,12 +17,20 @@ pub mod management;
 pub mod mdns;
 #[path = "../../../src/gateway/model.rs"]
 pub mod model;
+#[path = "../../../src/gateway/power_policy.rs"]
+pub mod power_policy;
 #[path = "../../../src/gateway/provisioning.rs"]
 pub mod provisioning;
 #[path = "../../../src/gateway/zigbee/service.rs"]
 pub mod service;
+#[path = "../../../src/gateway/rules/mod.rs"]
+pub mod rules;
 #[path = "../../../src/gateway/settings.rs"]
 pub mod settings;
+#[path = "../../../src/gateway/storage/files.rs"]
+pub mod storage_files;
+#[path = "../../../src/gateway/storage/spool.rs"]
+pub mod storage_spool;
 #[path = "../../../src/drivers/radio/zigbee_event.rs"]
 pub mod zigbee_event;
 
@@ -44,8 +52,8 @@ pub mod wifi_keepalive;
 
 pub mod gateway {
     pub use crate::{
-        ble_command, ble_scan, bus, command, management, mdns, model, provisioning, settings,
-        uplink, wifi_keepalive,
+        ble_command, ble_scan, bus, command, management, mdns, model, provisioning, rules,
+        settings, uplink, wifi_keepalive,
     };
 }
 
@@ -1525,4 +1533,424 @@ mod lan_command_tests {
             Err(LanCommandError::InvalidArgument)
         ));
     }
+
+
+    #[test]
+    fn parses_valid_rules_toml_and_rejects_invalid_variants() {
+        let valid = r#"
+# Local lighting rules
+version = 1
+
+[[rule]]
+id = "dark_light"
+enabled = true
+trigger_device = "zb_c8da29fffe0b5a64"
+trigger_endpoint = 1
+trigger_property = "illuminance"
+op = "lt"
+threshold = 500.0
+hysteresis = 80.0
+cooldown_s = 15
+action_device = "ble_3cdc75723ee6"
+action_endpoint = 1
+action = "set_brightness"
+value = 80
+
+[[rule]]
+id = "hot_switch"
+trigger_device = "*"
+trigger_property = "temperature"
+op = "ge"
+threshold = 30.5
+action_device = "zb_0102030405060708"
+action = "set_power"
+value = true
+"#;
+        let ruleset = crate::rules::parse_rules(valid).expect("valid rules");
+        assert_eq!(ruleset.version, 1);
+        assert_eq!(ruleset.rules.len(), 2);
+        assert_eq!(ruleset.rules[0].id, "dark_light");
+        assert_eq!(ruleset.rules[0].cooldown_s, 15);
+        assert_eq!(ruleset.rules[1].trigger_device, crate::rules::TriggerDevice::Any);
+        assert_eq!(ruleset.rules[1].cooldown_s, crate::rules::DEFAULT_COOLDOWN_S);
+
+        // Protocol mismatch: set_brightness on zb_* must fail
+        let bad_proto = r#"
+version = 1
+[[rule]]
+id = "bad"
+trigger_device = "*"
+trigger_property = "illuminance"
+op = "lt"
+threshold = 100
+action_device = "zb_0102030405060708"
+action = "set_brightness"
+value = 50
+"#;
+        assert!(crate::rules::parse_rules(bad_proto).is_err());
+
+        // Brightness out of 0..=100
+        let bad_level = r#"
+version = 1
+[[rule]]
+id = "bad_lvl"
+trigger_device = "*"
+trigger_property = "illuminance"
+op = "lt"
+threshold = 100
+action_device = "ble_3cdc75723ee6"
+action = "set_brightness"
+value = 101
+"#;
+        assert!(crate::rules::parse_rules(bad_level).is_err());
+
+        // Duplicate rule IDs rejected
+        let dup = r#"
+version = 1
+[[rule]]
+id = "same"
+trigger_device = "*"
+trigger_property = "illuminance"
+op = "lt"
+threshold = 100
+action_device = "ble_3cdc75723ee6"
+action = "set_brightness"
+value = 50
+
+[[rule]]
+id = "same"
+trigger_device = "*"
+trigger_property = "illuminance"
+op = "gt"
+threshold = 200
+action_device = "ble_3cdc75723ee6"
+action = "set_brightness"
+value = 0
+"#;
+        assert!(crate::rules::parse_rules(dup).is_err());
+
+        // Exceeding MAX_RULES rejected
+        let mut too_many = String::from("version = 1\n");
+        for i in 0..=crate::rules::MAX_RULES {
+            too_many.push_str(&format!(
+                "[[rule]]\nid = \"r{i}\"\ntrigger_device = \"*\"\ntrigger_property = \"illuminance\"\nop = \"lt\"\nthreshold = 100\naction_device = \"ble_3cdc75723ee6\"\naction = \"set_brightness\"\nvalue = 50\n"
+            ));
+        }
+        assert!(crate::rules::parse_rules(&too_many).is_err());
+    }
+
+    #[test]
+    fn rule_engine_enforces_hysteresis_cooldown_and_target_dedup() {
+        let toml = r#"
+version = 1
+[[rule]]
+id = "dark_on"
+trigger_device = "zb_c8da29fffe0b5a64"
+trigger_endpoint = 1
+trigger_property = "illuminance"
+op = "lt"
+threshold = 500.0
+hysteresis = 80.0
+cooldown_s = 10
+action_device = "ble_3cdc75723ee6"
+action_endpoint = 1
+action = "set_brightness"
+value = 80
+"#;
+        let ruleset = crate::rules::parse_rules(toml).unwrap();
+        let mut engine = crate::rules::RuleEngine::new(ruleset);
+        let sensor: crate::model::DeviceId = "zb_c8da29fffe0b5a64".parse().unwrap();
+        let lamp: crate::model::DeviceId = "ble_3cdc75723ee6".parse().unwrap();
+
+        let lux_ev = |v: f32| crate::model::GatewayEvent::Property {
+            device: sensor,
+            endpoint: 1,
+            property: crate::model::ILLUMINANCE,
+            value: crate::model::Value::Number(v),
+        };
+
+        // Drops below 500 while target lamp is still offline -> stays armed, does not fire
+        assert!(engine.on_event(lux_ev(450.0), 500).is_empty());
+        assert_eq!(engine.total_fired(), 0);
+
+        // Above threshold -> no action; bring lamp online
+        assert!(engine.on_event(lux_ev(700.0), 1_000).is_empty());
+        assert!(
+            engine
+                .on_event(
+                    crate::model::GatewayEvent::PeerPresence {
+                        device: lamp,
+                        address: 0,
+                        online: true,
+                    },
+                    1_500,
+                )
+                .is_empty()
+        );
+
+        // Drops below 500 while lamp online -> fires once
+        let fired = engine.on_event(lux_ev(450.0), 2_000);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].rule_id, "dark_on");
+        assert_eq!(fired[0].action, crate::command::Action::SetBrightness(80));
+
+        // Still below threshold -> disarmed, no repeat
+        assert!(engine.on_event(lux_ev(400.0), 3_000).is_empty());
+
+        // Inside hysteresis deadband (540 < 500 + 80) -> NOT re-armed
+        assert!(engine.on_event(lux_ev(540.0), 4_000).is_empty());
+        assert!(engine.on_event(lux_ev(450.0), 20_000).is_empty());
+
+        // Above threshold + hysteresis (600 >= 580) -> re-arms, but cooldown check:
+        assert!(engine.on_event(lux_ev(600.0), 5_000).is_empty());
+        // Within cooldown (5s < 10s since last fired at 2_000 -> wait at 8_000, diff = 6s < 10s)
+        assert!(engine.on_event(lux_ev(450.0), 8_000).is_empty());
+
+        // Target already at brightness 80 -> dedup skips firing even after cooldown
+        assert!(
+            engine
+                .on_event(
+                    crate::model::GatewayEvent::Property {
+                        device: lamp,
+                        endpoint: 1,
+                        property: crate::model::BRIGHTNESS,
+                        value: crate::model::Value::Number(80.0),
+                    },
+                    13_000,
+                )
+                .is_empty()
+        );
+        assert!(engine.on_event(lux_ev(600.0), 14_000).is_empty());
+        assert!(engine.on_event(lux_ev(450.0), 15_000).is_empty());
+
+        // Target turned off (brightness 0) -> re-arm & drop below 500 fires again
+        assert!(
+            engine
+                .on_event(
+                    crate::model::GatewayEvent::Property {
+                        device: lamp,
+                        endpoint: 1,
+                        property: crate::model::BRIGHTNESS,
+                        value: crate::model::Value::Number(0.0),
+                    },
+                    16_000,
+                )
+                .is_empty()
+        );
+        assert!(engine.on_event(lux_ev(600.0), 17_000).is_empty());
+        let fired2 = engine.on_event(lux_ev(450.0), 18_000);
+        assert_eq!(fired2.len(), 1);
+        assert_eq!(engine.total_fired(), 2);
+    }
+
+    #[test]
+    fn verified_rules_file_writes_replaces_and_recovers_backup() {
+        let dir = std::env::temp_dir().join(format!("tg-rules-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(crate::storage_files::load_rules_file(&dir).unwrap().is_none());
+
+        let v1 = "version = 1\n";
+        crate::storage_files::write_rules_verified(&dir, v1).unwrap();
+        assert_eq!(
+            crate::storage_files::load_rules_file(&dir).unwrap().as_deref(),
+            Some(v1)
+        );
+
+        let v2 = "version = 1\n# updated\n";
+        crate::storage_files::write_rules_verified(&dir, v2).unwrap();
+        assert_eq!(
+            crate::storage_files::load_rules_file(&dir).unwrap().as_deref(),
+            Some(v2)
+        );
+        assert!(!dir.join("rules.tmp").exists());
+        assert!(!dir.join("rules.bak").exists());
+
+        // Simulate power loss after rename rules.toml -> rules.bak before rules.tmp -> rules.toml
+        std::fs::rename(dir.join("rules.toml"), dir.join("rules.bak")).unwrap();
+        assert_eq!(
+            crate::storage_files::load_rules_file(&dir).unwrap().as_deref(),
+            Some(v2)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn offline_spool_appends_replays_skips_corrupt_tail_and_compacts() {
+        let dir = std::env::temp_dir().join(format!("tg-spool-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(crate::storage_spool::inspect(&dir).pending_bytes, 0);
+        assert!(crate::storage_spool::peek_next(&dir).unwrap().is_none());
+
+        let ev1 = br#"{"schema_version":1,"event_id":"gw:b1:1","replayed":false,"type":"property_reported","data":{"endpoint":"1","property":"humidity","value":48}}"#;
+        let ev2 = br#"{"schema_version":1,"event_id":"gw:b1:2","replayed":false,"type":"property_reported","data":{"endpoint":"1","property":"temperature","value":25.1}}"#;
+        assert!(crate::storage_spool::append_event(&dir, ev1).unwrap());
+        assert!(crate::storage_spool::append_event(&dir, ev2).unwrap());
+        assert!(crate::storage_spool::inspect(&dir).pending_bytes > 0);
+
+        // Append a simulated power-loss truncated line at tail
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join(crate::storage_spool::SPOOL_FILE))
+                .unwrap();
+            f.write_all(b"{\"schema_version\":1,\"broken_tail").unwrap();
+        }
+
+        // First peek returns ev1 rewritten with replayed: true
+        let (p1, off1) = crate::storage_spool::peek_next(&dir).unwrap().unwrap();
+        let v1: serde_json::Value = serde_json::from_slice(&p1).unwrap();
+        assert_eq!(v1["event_id"], "gw:b1:1");
+        assert_eq!(v1["replayed"], true);
+        // Without ack, peek returns same item again (crash-safe at-least-once)
+        let (p1_again, _) = crate::storage_spool::peek_next(&dir).unwrap().unwrap();
+        assert_eq!(p1, p1_again);
+        crate::storage_spool::ack_offset(&dir, off1).unwrap();
+
+        // Second peek returns ev2 with replayed: true
+        let (p2, off2) = crate::storage_spool::peek_next(&dir).unwrap().unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&p2).unwrap();
+        assert_eq!(v2["event_id"], "gw:b1:2");
+        assert_eq!(v2["replayed"], true);
+        crate::storage_spool::ack_offset(&dir, off2).unwrap();
+
+        // Third peek skips corrupt truncated tail and compacts both files
+        assert!(crate::storage_spool::peek_next(&dir).unwrap().is_none());
+        assert!(!dir.join(crate::storage_spool::SPOOL_FILE).exists());
+        assert!(!dir.join(crate::storage_spool::POS_FILE).exists());
+
+        // Stale pos > file_len self-heals on next append
+        std::fs::write(dir.join(crate::storage_spool::SPOOL_FILE), b"old").unwrap();
+        std::fs::write(dir.join(crate::storage_spool::POS_FILE), b"9999").unwrap();
+        assert!(crate::storage_spool::append_event(&dir, ev1).unwrap());
+        assert!(crate::storage_spool::inspect(&dir).pending_bytes > 0);
+        let (p3, off3) = crate::storage_spool::peek_next(&dir).unwrap().unwrap();
+        let v3: serde_json::Value = serde_json::from_slice(&p3).unwrap();
+        assert_eq!(v3["event_id"], "gw:b1:1");
+        assert_eq!(v3["replayed"], true);
+        crate::storage_spool::ack_offset(&dir, off3).unwrap();
+        assert_eq!(crate::storage_spool::inspect(&dir).pending_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn power_monitor_disarms_on_floating_boot_and_debounces_mains_loss() {
+        use crate::power_policy::{PowerAction, PowerMonitor, PowerPhase};
+
+        // Bare devkit / floating HIGH at boot must stay Unarmed and never false-trigger
+        let mut bare = PowerMonitor::new(true);
+        assert_eq!(bare.phase(), PowerPhase::Unarmed);
+        assert_eq!(bare.sample(true), PowerAction::None);
+        assert_eq!(bare.sample(true), PowerAction::None);
+        assert_eq!(bare.phase(), PowerPhase::Unarmed);
+
+        // Once external supply LOW is observed, it arms
+        assert_eq!(bare.sample(false), PowerAction::ArmedNow);
+        assert_eq!(bare.phase(), PowerPhase::Armed);
+
+        // Single glitch HIGH -> Confirming(1), then LOW recovers back to Armed
+        assert_eq!(bare.sample(true), PowerAction::None);
+        assert_eq!(bare.phase(), PowerPhase::Confirming(1));
+        assert_eq!(bare.sample(false), PowerAction::None);
+        assert_eq!(bare.phase(), PowerPhase::Armed);
+
+        // Two consecutive HIGH samples confirm mains loss -> BeginShutdown once
+        assert_eq!(bare.sample(true), PowerAction::None);
+        assert_eq!(bare.sample(true), PowerAction::BeginShutdown);
+        assert_eq!(bare.phase(), PowerPhase::ShuttingDown);
+        assert_eq!(bare.sample(true), PowerAction::None);
+    }
+
+    #[test]
+    fn ui_page_cycles_and_qr_toggles_cleanly() {
+        let _lock = crate::bus::TEST_LOCK.lock().unwrap();
+        crate::bus::set_provisioning_active(false);
+        // Normalize back to Overview first
+        while crate::bus::ui_snapshot().page != crate::bus::UiPage::Overview {
+            crate::bus::next_ui_page();
+        }
+        assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Network);
+        assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Storage);
+        assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Overview);
+
+        assert!(crate::bus::toggle_provisioning_qr());
+        assert!(crate::bus::ui_snapshot().provisioning_active);
+        // Short press while QR is open returns to Overview
+        assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Overview);
+        assert!(!crate::bus::ui_snapshot().provisioning_active);
+    }
+}
+
+
+#[test]
+fn info_json_exposes_board_health_and_power_state() {
+    let info = management::GatewayInfo {
+        gateway_id: "tinygate-dev".to_string(),
+        hostname: "tinygate-fe0b".to_string(),
+        instance_name: "TinyGate-fe0b".to_string(),
+        boot_id: "boot_1".to_string(),
+        boot_counter: 1,
+        port: 8080,
+    };
+    let mut state = management::ManagementState::new(info);
+    state.set_mqtt_connected(true);
+    state.set_power_state("armed");
+    state.set_board_health(Some(38.46), Some(96_256));
+    let json = state.info_json();
+    assert_eq!(json["mqtt_connected"], true);
+    assert_eq!(json["power_state"], "armed");
+    assert_eq!(json["soc_temp_c"], 38.5);
+    assert_eq!(json["free_heap_bytes"], 96_256);
+}
+
+#[test]
+fn bus_retains_all_five_properties_without_eviction() {
+    let _guard = bus::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dev = model::DeviceId::Zigbee([1, 2, 3, 4, 5, 6, 7, 8]);
+    let ble = model::DeviceId::Ble([0x3c, 0xdc, 0x75, 0x72, 0x3e, 0xe6]);
+    bus::publish(model::GatewayEvent::Property {
+        device: dev,
+        endpoint: 1,
+        property: model::TEMPERATURE,
+        value: model::Value::Number(25.0),
+    });
+    bus::publish(model::GatewayEvent::Property {
+        device: dev,
+        endpoint: 1,
+        property: model::HUMIDITY,
+        value: model::Value::Number(45.0),
+    });
+    bus::publish(model::GatewayEvent::Property {
+        device: dev,
+        endpoint: 1,
+        property: model::ILLUMINANCE,
+        value: model::Value::Number(120.0),
+    });
+    bus::publish(model::GatewayEvent::Property {
+        device: ble,
+        endpoint: 1,
+        property: model::BRIGHTNESS,
+        value: model::Value::Number(60.0),
+    });
+    bus::publish(model::GatewayEvent::Property {
+        device: dev,
+        endpoint: 1,
+        property: model::POWER,
+        value: model::Value::Bool(true),
+    });
+    let snap = bus::ui_snapshot();
+    let names: Vec<&str> = snap.latest.iter().flatten().map(|(p, _)| p.name()).collect();
+    assert!(names.contains(&"temperature"));
+    assert!(names.contains(&"humidity"));
+    assert!(names.contains(&"illuminance"));
+    assert!(names.contains(&"brightness"));
+    assert!(names.contains(&"power"));
 }
