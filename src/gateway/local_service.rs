@@ -96,18 +96,12 @@ fn run_http() {
 fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
-    let body_start = loop {
+    let (head_end, decoded_body) = loop {
         let read = stream.read(&mut chunk)?;
         if read == 0 {
             return Ok(());
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if let Some(position) = find_header_end(&buffer) {
-            let length = content_length(&buffer[..position]);
-            if buffer.len() >= position + 4 + length {
-                break position + 4;
-            }
-        }
         if buffer.len() > HTTP_MAX_REQUEST {
             return write_json(
                 stream,
@@ -115,9 +109,29 @@ fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
                 &json!({"error": {"code": "PAYLOAD_TOO_LARGE", "message": "request too large"}}),
             );
         }
+        if let Some(position) = find_header_end(&buffer) {
+            let body_start = position + 4;
+            if is_chunked(&buffer[..position]) {
+                match management::decode_chunked_body(&buffer[body_start..]) {
+                    management::ChunkedBody::Complete(decoded) => break (position, decoded),
+                    management::ChunkedBody::Incomplete => continue,
+                    management::ChunkedBody::Invalid => {
+                        return write_json(
+                            stream,
+                            400,
+                            &json!({"error": {"code": "INVALID_ARGUMENT", "message": "invalid chunked body"}}),
+                        );
+                    }
+                }
+            } else {
+                let length = content_length(&buffer[..position]);
+                if buffer.len() >= body_start + length {
+                    break (position, buffer[body_start..body_start + length].to_vec());
+                }
+            }
+        }
     };
 
-    let head_end = body_start - 4;
     let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or_default();
@@ -125,9 +139,7 @@ fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
     let path = target.split('?').next().unwrap_or_default();
-    let body = &buffer[body_start..];
-    let body_len = content_length(&buffer[..head_end]).min(body.len());
-    let body = &body[..body_len];
+    let body = decoded_body.as_slice();
 
     match (method, path) {
         ("GET", "/api/v1/info") => match management::info_json() {
@@ -219,6 +231,19 @@ fn handle_command(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn is_chunked(headers: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines() {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn content_length(headers: &[u8]) -> usize {

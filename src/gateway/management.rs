@@ -287,3 +287,53 @@ pub fn gateway_id() -> Option<String> {
 pub fn info_snapshot() -> Option<GatewayInfo> {
     with_state(|state| state.info.clone())
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChunkedBody {
+    Complete(Vec<u8>),
+    Incomplete,
+    Invalid,
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body (bounded by the caller).
+pub fn decode_chunked_body(raw: &[u8]) -> ChunkedBody {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return ChunkedBody::Incomplete;
+        };
+        let line = &raw[pos..pos + rel_crlf];
+        let Ok(text) = std::str::from_utf8(line) else {
+            return ChunkedBody::Invalid;
+        };
+        let size_hex = text.split(";").next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return ChunkedBody::Invalid;
+        }
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return ChunkedBody::Invalid;
+        };
+        pos += rel_crlf + 2;
+        if size == 0 {
+            if raw[pos..].starts_with(b"\r\n") {
+                return ChunkedBody::Complete(out);
+            }
+            if raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                return ChunkedBody::Complete(out);
+            }
+            return ChunkedBody::Incomplete;
+        }
+        let Some(data_end) = pos.checked_add(size) else {
+            return ChunkedBody::Invalid;
+        };
+        if raw.len() < data_end + 2 {
+            return ChunkedBody::Incomplete;
+        }
+        if &raw[data_end..data_end + 2] != b"\r\n" {
+            return ChunkedBody::Invalid;
+        }
+        out.extend_from_slice(&raw[pos..data_end]);
+        pos = data_end + 2;
+    }
+}

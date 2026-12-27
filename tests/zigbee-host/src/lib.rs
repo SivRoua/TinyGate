@@ -1486,6 +1486,19 @@ mod lan_command_tests {
     use super::command::Action;
     use super::management::{LanCommandError, parse_lan_command};
     #[test]
+    fn decodes_chunked_http_bodies_for_lan_commands() {
+        use crate::management::{ChunkedBody, decode_chunked_body};
+        let payload = br#"{"device_id":"ble_3cdc75723ee6","endpoint":1,"action":"set_brightness","brightness":75}"#;
+        let framed = format!("{:x}\r\n{}\r\n0\r\n\r\n", payload.len(), std::str::from_utf8(payload).unwrap());
+        assert_eq!(
+            decode_chunked_body(framed.as_bytes()),
+            ChunkedBody::Complete(payload.to_vec())
+        );
+        assert_eq!(decode_chunked_body(&framed.as_bytes()[..12]), ChunkedBody::Incomplete);
+        assert_eq!(decode_chunked_body(b"zz\r\nhi\r\n0\r\n\r\n"), ChunkedBody::Invalid);
+    }
+
+    #[test]
     fn parses_both_lan_actions_and_rejects_invalid_inputs() {
         let (power, _) = parse_lan_command(br#"{"device_id":"zb_0102030405060708","endpoint":1,"action":"set_power","power":true}"#).unwrap();
         assert_eq!(power.action, Action::SetPower(true));
