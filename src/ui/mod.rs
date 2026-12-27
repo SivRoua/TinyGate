@@ -342,7 +342,7 @@ pub async fn ui_task(mut ui: Ui, boot_uptime_ms: u64, provisioning: Option<Strin
     lower_own_priority();
     let started = Instant::now();
     let mut state = ViewState::default();
-    let mut ticker = Ticker::every(Duration::from_millis(200));
+    let mut ticker = Ticker::every(Duration::from_millis(50));
     let mut qr_drawn = false;
     let mut qr_failed = false;
     let mut power_drawn: Option<bool> = None;

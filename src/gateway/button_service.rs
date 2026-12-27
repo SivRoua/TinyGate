@@ -9,8 +9,8 @@ use crate::gateway::{bus, zigbee};
 use embassy_time::{Duration, Ticker};
 use log::{info, warn};
 
-const DOUBLE_CLICK_WINDOW_MS: u32 = 400;
-const POLL_PERIOD: Duration = Duration::from_millis(40);
+const DOUBLE_CLICK_WINDOW_MS: u32 = 250;
+const POLL_PERIOD: Duration = Duration::from_millis(20);
 
 #[embassy_executor::task]
 pub async fn button_service_task() {

@@ -189,4 +189,4 @@
   - Host Tested：`tests/zigbee-host` **61/61 通过**。
   - Build Verified：`riscv32imac-esp-espidf` 编译通过（App 占分区 58.80%）。
   - Hardware Verified（ESP32-C6 Board3 + C6 Zigbee 节点 + S3 BLE 控制器 + Debian 暂存云）：TF 卡 4 GB 挂载、冷启动加载 2 条规则、光照自动调光、断网 6 条事件冷重启补传并压缩归零、LAN 与 Cloud 双向 Zigbee `set_power`（`0x0006`）回读确认、BLE `set_brightness` 控制、Board3 绿灯与 SoC 温度上板均实机通过。
-  - 未执行物理项：SW1 现场按压三态验收、接外电 5V 进入 `ARMED` 后拔电标定超级电容保持窗口、切回正式云端 `39.107.159.76:8883` TLS 终验。（注：实物蜂鸣器位于 ESP32-S3 `GPIO21`，不在 C6 节点。）
+  - 补充实机验证与优化：Board3 SW1 物理按键三态及外电 5V 拔电显示紧急告警并关机已实机通过；为降低翻页体感延迟，将双击判定窗口从 400 ms 收紧至 250 ms、按键轮询 20 ms、OLED 刷新周期 50 ms（差分跳过空闲写屏）。待完成项：切回正式云端 `39.107.159.76:8883` TLS 终验。（注：实物蜂鸣器位于 ESP32-S3 `GPIO21`，C6 节点已恢复为纯传感器固件。）
