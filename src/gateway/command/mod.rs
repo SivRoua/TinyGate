@@ -4,11 +4,10 @@ pub mod model;
 
 pub(crate) use model::utc_now;
 pub use model::{
-    Failure, MAX_COMMAND_ID_BYTES, MAX_TTL_MS, Outcome, ResultEvent, SetPower, Store, SubmitError,
-    Work, set_network_time,
+    Action, Command, Failure, MAX_BRIGHTNESS, MAX_COMMAND_ID_BYTES, MAX_TTL_MS, Outcome, Protocol,
+    ResultEvent, Store, SubmitError, Work, set_network_time,
 };
 
-use crate::gateway::model::DeviceId;
 use embassy_time::{Duration, Instant};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use journal::Journal;
@@ -32,7 +31,7 @@ pub(crate) fn init(partition: EspDefaultNvsPartition) -> anyhow::Result<()> {
 }
 
 /// Queue a backend command. An accepted or final outcome is emitted through the outbox.
-pub fn submit(command: SetPower) -> Result<(), SubmitError> {
+pub fn submit(command: Command) -> Result<(), SubmitError> {
     if command.expires_at_ms.is_none() {
         return Err(SubmitError::Invalid);
     }
@@ -40,7 +39,7 @@ pub fn submit(command: SetPower) -> Result<(), SubmitError> {
 }
 
 /// Local entry point for a controller or hardware bring-up. Does not require SNTP.
-pub fn submit_local(command: SetPower, timeout_ms: u64) -> Result<(), SubmitError> {
+pub fn submit_local(command: Command, timeout_ms: u64) -> Result<(), SubmitError> {
     if command.expires_at_ms.is_some() || !(100..=MAX_TTL_MS).contains(&timeout_ms) {
         return Err(SubmitError::Invalid);
     }
@@ -50,12 +49,8 @@ pub fn submit_local(command: SetPower, timeout_ms: u64) -> Result<(), SubmitErro
     )
 }
 
-fn enqueue(command: SetPower, local_deadline: Option<Instant>) -> Result<(), SubmitError> {
-    if command.command_id.is_empty()
-        || command.command_id.len() > MAX_COMMAND_ID_BYTES
-        || DeviceId::from_ieee(command.device.ieee()).is_none()
-        || !(1..=240).contains(&command.endpoint)
-    {
+fn enqueue(command: Command, local_deadline: Option<Instant>) -> Result<(), SubmitError> {
+    if !command.is_valid() {
         return Err(SubmitError::Invalid);
     }
     journal()
@@ -77,11 +72,20 @@ pub fn acknowledge(result: &ResultEvent) -> anyhow::Result<()> {
 
 /// Production adapter for [`Store`]. The journal stays behind its own mutex so
 /// ingress and the access service never share a mutable borrow.
-pub struct GlobalStore;
+pub struct GlobalStore(Protocol);
+
+impl GlobalStore {
+    pub fn zigbee() -> Self {
+        Self(Protocol::Zigbee)
+    }
+    pub fn ble() -> Self {
+        Self(Protocol::Ble)
+    }
+}
 
 impl Store for GlobalStore {
     fn next(&mut self, recovery: bool) -> Option<Work> {
-        journal()?.next_work(recovery)
+        journal()?.next_work(self.0, recovery)
     }
 
     fn record(&mut self, command_id: &str, outcome: Outcome) -> anyhow::Result<()> {

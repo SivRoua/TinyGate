@@ -69,12 +69,12 @@
 ```
 
 - `online` 来自设备入网/活动与离线事件；属性值来自各服务的动态属性观测。
-- 网关直连的 BLE 控制器也会出现在列表中，`device_id` 形如 `ble_<BLE MAC>`，例如端点 `1` 的 `brightness`（0–100，单位 `%`）；当前 `/commands` 仍只支持 Zigbee `set_power`，BLE 亮度控制走 App 的 BLE 会话。
+- 网关直连的 BLE 控制器也会出现在列表中，`device_id` 形如 `ble_<BLE MAC>`，例如端点 `1` 的 `brightness`（0–100，单位 `%`）；`/commands` 支持 Zigbee `set_power` 与 BLE 控制器 `set_brightness`。
 - `value` 可以是 boolean / number / string，单位与显示标签随属性变化，客户端不写死属性名。
 
 ### `POST /api/v1/commands`
 
-局域网本地控制入口，复用网关现有 `set_power` 命令管线（`command::submit_local`）：
+局域网本地控制入口，复用网关命令 journal（`command::submit_local`）。请求为扁平 JSON：
 
 请求：
 
@@ -88,8 +88,14 @@
 }
 ```
 
-- `action` 目前仅支持 `set_power`；`timeout_ms` 100–30000，默认 5000；`endpoint` 1–240。
-- 成功返回 `202 Accepted`：`{"command_id":"lan-...","status":"accepted"}`；实际执行结果通过 `GET /api/v1/devices` 中属性的后续上报体现。
+BLE 控制器请求示例：
+
+```json
+{"device_id":"ble_3cdc75723ee6","endpoint":1,"action":"set_brightness","brightness":50,"timeout_ms":5000}
+```
+
+- Zigbee 使用 `set_power` 与 boolean `power`，endpoint 为 1–240；BLE 使用 `set_brightness` 与整数 `brightness`（0–100），endpoint 必须为 1。`timeout_ms` 100–30000，默认 5000。动作与设备协议不匹配返回 422 `UNSUPPORTED_ACTION`；参数、JSON、端点或超时无效返回 400 `INVALID_ARGUMENT`。
+- 成功返回 `202 Accepted`：`{"command_id":"lan-...","status":"accepted"}`；实际执行结果通过 MQTT command_results 和设备属性后续上报体现。
 - 错误统一为 `{"error":{"code":"...","message":"..."}}`：400 `INVALID_ARGUMENT`、422 `UNSUPPORTED_ACTION`、409 `IDEMPOTENCY_CONFLICT`、503 `UNAVAILABLE`。
 
 ## 安全边界
@@ -102,7 +108,8 @@
 | 能力 | 状态 | 位置 |
 | --- | --- | --- |
 | mDNS 广播/应答（PTR/SRV/TXT/A） | Hardware Verified（PC mDNS 查询与 Android NsdManager 发现均通过） | `src/gateway/mdns.rs` |
-| 本地管理 HTTP API | Hardware Verified（`info`/`devices`/`commands` 在 COM6 + 局域网实测；`set_power` 返回 202/400/422） | `src/gateway/local_service.rs`、`src/gateway/management.rs` |
+| 本地管理 HTTP API 与 Zigbee `set_power` | Hardware Verified（`info`/`devices`/`commands` 在 COM6 + 局域网实测） | `src/gateway/local_service.rs`、`src/gateway/management.rs` |
+| BLE `set_brightness` 命令入口 | Implemented；Host Tested；Hardware Verified 待上板 | `src/gateway/management.rs`、`src/gateway/local_service.rs` |
 | App 局域网发现 | Hardware Verified（Android 7.1.1 实机发现 `TinyGate-fe0b` 并显示 IP/固件） | `TinyGate-App` 的 `LanDiscoveryService` |
 | App 管理页 | Hardware Verified（显示网关信息与动态传感器属性，3 秒轮询） | `TinyGate-App` 的 `ManagementScreen` |
 | 真实可控执行器（power 设备）控制 | 待真实 Zigbee 开关设备验证（当前实测节点为传感器） | — |

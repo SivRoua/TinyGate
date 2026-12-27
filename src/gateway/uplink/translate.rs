@@ -3,7 +3,8 @@
 //! No I/O lives here: the bus event vocabulary is mapped to the server
 //! contract (`contracts/mqtt.md`), and inbound commands are validated before
 //! they reach the command journal.
-use crate::gateway::command::{Failure, Outcome, ResultEvent, SetPower};
+use crate::gateway::command::{Action, Command, Failure, Outcome, ResultEvent};
+use crate::gateway::model::DeviceId;
 use crate::gateway::model::{GatewayEvent, Value};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -120,7 +121,10 @@ pub fn command_result_json(gateway_id: &str, result: &ResultEvent) -> Json {
         Outcome::Accepted => ("accepted", Json::Null, Json::Null),
         Outcome::Succeeded => (
             "succeeded",
-            json!({ "power": result.command.on }),
+            match result.command.action {
+                Action::SetPower(on) => json!({ "power": on }),
+                Action::SetBrightness(level) => json!({ "brightness": level }),
+            },
             Json::Null,
         ),
         Outcome::Expired => (
@@ -183,20 +187,16 @@ struct RawCommand {
     device_id: String,
     endpoint: String,
     action: String,
-    params: RawPower,
+    #[serde(default)]
+    params: Json,
     #[allow(dead_code)]
     issued_at_ms: u64,
     expires_at_ms: u64,
 }
 
-#[derive(Deserialize)]
-struct RawPower {
-    power: bool,
-}
-
 /// Outcome of validating an inbound `GatewayCommand`.
 pub enum CommandDecision {
-    Submit(SetPower),
+    Submit(Command),
     Reject {
         command_id: String,
         device_id: String,
@@ -233,13 +233,6 @@ pub fn parse_gateway_command(
         code,
         message,
     };
-    if raw.action != "set_power" {
-        return Ok(reject(
-            "failed",
-            "UNSUPPORTED_ACTION",
-            "only set_power is supported",
-        ));
-    }
     let device = match raw.device_id.parse() {
         Ok(device) => device,
         Err(_) => return Ok(reject("failed", "INVALID_ARGUMENT", "invalid device_id")),
@@ -247,6 +240,49 @@ pub fn parse_gateway_command(
     let endpoint = match raw.endpoint.parse::<u8>() {
         Ok(endpoint) if (1..=240).contains(&endpoint) => endpoint,
         _ => return Ok(reject("failed", "INVALID_ARGUMENT", "invalid endpoint")),
+    };
+    let action = match raw.action.as_str() {
+        "set_power" if matches!(device, DeviceId::Zigbee(_)) => {
+            let Some(on) = raw.params.get("power").and_then(Json::as_bool) else {
+                return Ok(reject(
+                    "failed",
+                    "INVALID_ARGUMENT",
+                    "power must be boolean",
+                ));
+            };
+            Action::SetPower(on)
+        }
+        "set_brightness" if matches!(device, DeviceId::Ble(_)) => {
+            if endpoint != 1 {
+                return Ok(reject(
+                    "failed",
+                    "INVALID_ARGUMENT",
+                    "BLE endpoint must be 1",
+                ));
+            }
+            let Some(value) = raw
+                .params
+                .get("brightness")
+                .and_then(Json::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|v| *v <= 100)
+            else {
+                return Ok(reject(
+                    "failed",
+                    "INVALID_ARGUMENT",
+                    "brightness must be an integer from 0 to 100",
+                ));
+            };
+            Action::SetBrightness(value)
+        }
+        "set_power" | "set_brightness" => {
+            return Ok(reject(
+                "failed",
+                "UNSUPPORTED_ACTION",
+                "action does not match device protocol",
+            ));
+        }
+        _ => return Ok(reject("failed", "UNSUPPORTED_ACTION", "unsupported action")),
     };
     let Some(now) = now_ms else {
         return Ok(reject("failed", "CLOCK_UNSYNCED", "网关时间未同步"));
@@ -258,11 +294,11 @@ pub fn parse_gateway_command(
             "命令在到达网关前已过期",
         ));
     }
-    Ok(CommandDecision::Submit(SetPower {
+    Ok(CommandDecision::Submit(Command {
         command_id: raw.command_id,
         device,
         endpoint,
-        on: raw.params.power,
+        action,
         expires_at_ms: Some(raw.expires_at_ms),
     }))
 }

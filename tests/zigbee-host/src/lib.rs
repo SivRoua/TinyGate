@@ -3,6 +3,8 @@
 
 extern crate self as esp_idf_svc;
 
+#[path = "../../../src/gateway/ble_command.rs"]
+pub mod ble_command;
 #[path = "../../../src/gateway/ble_scan.rs"]
 pub mod ble_scan;
 #[path = "../../../src/gateway/bus.rs"]
@@ -17,20 +19,24 @@ pub mod mdns;
 pub mod model;
 #[path = "../../../src/gateway/provisioning.rs"]
 pub mod provisioning;
-#[path = "../../../src/gateway/settings.rs"]
-pub mod settings;
 #[path = "../../../src/gateway/zigbee/service.rs"]
 pub mod service;
+#[path = "../../../src/gateway/settings.rs"]
+pub mod settings;
 #[path = "../../../src/drivers/radio/zigbee_event.rs"]
 pub mod zigbee_event;
 
+#[path = "../../../src/gateway/uplink/client.rs"]
+pub mod uplink_client;
+#[path = "../../../src/gateway/uplink/mqtt.rs"]
+pub mod uplink_mqtt;
+pub use uplink_mqtt as mqtt;
+#[path = "../../../src/gateway/uplink/translate.rs"]
+pub mod uplink_translate;
 pub mod uplink {
-    #[path = "../../../../src/gateway/uplink/client.rs"]
-    pub mod client;
-    #[path = "../../../../src/gateway/uplink/mqtt.rs"]
-    pub mod mqtt;
-    #[path = "../../../../src/gateway/uplink/translate.rs"]
-    pub mod translate;
+    pub use crate::uplink_client as client;
+    pub use crate::uplink_mqtt as mqtt;
+    pub use crate::uplink_translate as translate;
 }
 
 #[path = "../../../src/gateway/wifi_keepalive.rs"]
@@ -38,8 +44,8 @@ pub mod wifi_keepalive;
 
 pub mod gateway {
     pub use crate::{
-        ble_scan, bus, command, management, mdns, model, provisioning, settings, uplink,
-        wifi_keepalive,
+        ble_command, ble_scan, bus, command, management, mdns, model, provisioning, settings,
+        uplink, wifi_keepalive,
     };
 }
 
@@ -102,7 +108,7 @@ pub mod nvs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::{Failure, Outcome, SetPower, Store, Work};
+    use crate::command::{Action, Command, Failure, Outcome, Store, Work};
     use crate::model::{DeviceId, HUMIDITY, ILLUMINANCE, POWER, TEMPERATURE, Value};
     use crate::service::Service;
     use crate::service::decode::{decode, reporting, supported};
@@ -260,11 +266,11 @@ mod tests {
 
     fn work(id: &str, on: bool) -> Work {
         Work {
-            command: SetPower {
+            command: Command {
                 command_id: id.to_owned(),
                 device: DeviceId::from_ieee(IEEE).unwrap(),
                 endpoint: TARGET.endpoint,
-                on,
+                action: Action::SetPower(on),
                 expires_at_ms: None,
             },
             local_deadline: Some(Instant::now() + Duration::from_secs(5)),
@@ -797,7 +803,7 @@ mod local_net_tests {
 
 #[cfg(test)]
 mod uplink_tests {
-    use super::command::{Failure, Outcome, ResultEvent, SetPower};
+    use super::command::{Action, Command, Failure, Outcome, ResultEvent};
     use super::model::{DeviceId, GatewayEvent, HUMIDITY, TEMPERATURE, Value};
     use super::uplink::translate::{
         CommandDecision, EventIdentity, command_result_json, parse_gateway_command, status_json,
@@ -899,11 +905,11 @@ mod uplink_tests {
         assert_eq!(status["connection_id"], "conn_7_1");
         assert_eq!(status["connection_seq"], 1);
 
-        let command = SetPower {
+        let command = Command {
             command_id: "cmd_1".to_string(),
             device: DeviceId::from_ieee([1; 8]).unwrap(),
             endpoint: 1,
-            on: true,
+            action: Action::SetPower(true),
             expires_at_ms: Some(1_797_000_010_000),
         };
         let accepted = command_result_json(
@@ -972,7 +978,7 @@ mod uplink_tests {
         ) {
             Ok(CommandDecision::Submit(command)) => {
                 assert_eq!(command.command_id, "cmd_9");
-                assert_eq!(command.on, true);
+                assert_eq!(command.action, Action::SetPower(true));
                 assert_eq!(command.endpoint, 1);
                 assert_eq!(command.expires_at_ms, Some(1_797_000_005_000));
             }
@@ -986,9 +992,19 @@ mod uplink_tests {
             "tinygate-dev",
             Some(1_797_000_001_000),
         ) {
-            Ok(CommandDecision::Reject { status, code, .. }) => {
+            Ok(CommandDecision::Reject {
+                command_id,
+                device_id,
+                endpoint,
+                status,
+                code,
+                ..
+            }) => {
                 assert_eq!(status, "failed");
                 assert_eq!(code, "UNSUPPORTED_ACTION");
+                assert_eq!(command_id, "cmd_9");
+                assert_eq!(device_id, device);
+                assert_eq!(endpoint, "1");
             }
             _ => panic!("unsupported action should reject"),
         }
@@ -1168,5 +1184,332 @@ mod uplink_tests {
             Packet::PingResp
         );
         broker.join().unwrap();
+    }
+
+    #[test]
+    fn brightness_commands_and_result_state_are_protocol_specific() {
+        let payload = json!({"schema_version":1,"command_id":"ble_1","gateway_id":"tinygate-dev","device_id":"ble_010203040506","endpoint":"1","action":"set_brightness","params":{"brightness":50},"issued_at_ms":1,"expires_at_ms":1_797_000_005_000u64});
+        let CommandDecision::Submit(command) = parse_gateway_command(
+            payload.to_string().as_bytes(),
+            "tinygate-dev",
+            Some(1_797_000_001_000),
+        )
+        .unwrap() else {
+            panic!("brightness should submit");
+        };
+        assert_eq!(command.action, Action::SetBrightness(50));
+        let result = command_result_json(
+            "tinygate-dev",
+            &ResultEvent {
+                command: command.clone(),
+                outcome: Outcome::Succeeded,
+            },
+        );
+        assert_eq!(result["reported_state"], json!({"brightness":50}));
+        let mut bad = payload.clone();
+        bad["device_id"] = json!("zb_0102030405060708");
+        assert!(matches!(
+            parse_gateway_command(
+                bad.to_string().as_bytes(),
+                "tinygate-dev",
+                Some(1_797_000_001_000)
+            )
+            .unwrap(),
+            CommandDecision::Reject {
+                code: "UNSUPPORTED_ACTION",
+                ..
+            }
+        ));
+        let mut bad = payload;
+        bad["params"]["brightness"] = json!(100.5);
+        assert!(matches!(
+            parse_gateway_command(
+                bad.to_string().as_bytes(),
+                "tinygate-dev",
+                Some(1_797_000_001_000)
+            )
+            .unwrap(),
+            CommandDecision::Reject {
+                code: "INVALID_ARGUMENT",
+                ..
+            }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod ble_command_tests {
+    use super::ble_command::{BleAction, BleCommandRunner, LinkState};
+    use super::command::{Action, Command, Failure, Outcome, Store, Work};
+    use super::model::DeviceId;
+    use anyhow::Result;
+    use embassy_time::{Duration, Instant};
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct MemoryStore {
+        queue: VecDeque<Work>,
+        results: Vec<(String, Outcome)>,
+        fail_records: usize,
+    }
+    impl Store for MemoryStore {
+        fn next(&mut self, recovery: bool) -> Option<Work> {
+            let index = self.queue.iter().position(|w| w.recovery == recovery)?;
+            self.queue.remove(index)
+        }
+        fn record(&mut self, id: &str, outcome: Outcome) -> Result<()> {
+            if self.fail_records > 0 {
+                self.fail_records -= 1;
+                anyhow::bail!("injected store failure");
+            }
+            self.results.push((id.to_owned(), outcome));
+            Ok(())
+        }
+    }
+    fn work(id: &str, recovery: bool, cloud: bool, deadline: Instant) -> Work {
+        Work {
+            command: Command::set_brightness(
+                id.into(),
+                DeviceId::from_ble([1, 2, 3, 4, 5, 6]).unwrap(),
+                1,
+                50,
+                cloud.then_some(1_797_000_005_000),
+            ),
+            local_deadline: Some(deadline),
+            recovery,
+            was_accepted: recovery,
+        }
+    }
+    fn link(ready: bool, brightness: Option<u8>, busy: bool) -> LinkState {
+        LinkState {
+            connected_device: Some(DeviceId::from_ble([1, 2, 3, 4, 5, 6]).unwrap()),
+            ready,
+            current_brightness: brightness,
+            phone_write_busy: busy,
+        }
+    }
+
+    #[test]
+    fn normal_write_waits_for_phone_lane_and_requires_matching_indication() {
+        let now = Instant::now();
+        let mut store = MemoryStore::default();
+        store
+            .queue
+            .push_back(work("normal", false, false, now + Duration::from_secs(8)));
+        let mut runner = BleCommandRunner::new();
+        assert_eq!(
+            runner.poll(now, &mut store, link(true, Some(0), true)),
+            None
+        );
+        assert!(!runner.is_owning_write_lane());
+        assert_eq!(
+            runner.poll(now, &mut store, link(true, Some(0), false)),
+            Some(BleAction::WriteBrightness { value: 50 })
+        );
+        assert!(runner.is_owning_write_lane());
+        runner.on_write_ack(now, 0, &mut store);
+        runner.on_indicated(49, &mut store);
+        assert!(!store.results.iter().any(|r| r.1.terminal()));
+        runner.on_indicated(50, &mut store);
+        assert_eq!(store.results.last().map(|r| r.1), Some(Outcome::Succeeded));
+    }
+
+    #[test]
+    fn offline_expiry_ack_disconnect_and_local_timeout_are_terminal() {
+        let now = Instant::now();
+        let mut runner = BleCommandRunner::new();
+        let mut store = MemoryStore::default();
+        store
+            .queue
+            .push_back(work("offline", false, false, now + Duration::from_secs(4)));
+        runner.poll(now, &mut store, LinkState::default());
+        assert_eq!(
+            store.results.last().map(|r| r.1),
+            Some(Outcome::Failed(Failure::DeviceOffline))
+        );
+        store.queue.push_back(work("expired", false, false, now));
+        runner.poll(now, &mut store, link(true, None, false));
+        assert_eq!(
+            store.results.last().map(|r| r.1),
+            Some(Outcome::Failed(Failure::DeviceTimeout))
+        );
+        store
+            .queue
+            .push_back(work("ack", false, false, now + Duration::from_secs(8)));
+        assert!(
+            runner
+                .poll(now, &mut store, link(true, None, false))
+                .is_some()
+        );
+        runner.on_write_ack(now, 1, &mut store);
+        assert_eq!(
+            store.results.last().map(|r| r.1),
+            Some(Outcome::Failed(Failure::ExecutionUncertain))
+        );
+        store.queue.push_back(work(
+            "disconnect",
+            false,
+            false,
+            now + Duration::from_secs(8),
+        ));
+        assert!(
+            runner
+                .poll(now, &mut store, link(true, None, false))
+                .is_some()
+        );
+        runner.on_disconnected(&mut store);
+        assert_eq!(
+            store.results.last().map(|r| r.1),
+            Some(Outcome::Failed(Failure::ExecutionUncertain))
+        );
+    }
+
+    #[test]
+    fn recovery_readback_skips_or_replays_and_terminal_persist_retries() {
+        let now = Instant::now();
+        let mut runner = BleCommandRunner::new();
+        let mut store = MemoryStore::default();
+        store
+            .queue
+            .push_back(work("match", true, false, now + Duration::from_secs(8)));
+        runner.poll(now, &mut store, link(true, Some(50), false));
+        assert_eq!(store.results.last().map(|r| r.1), Some(Outcome::Succeeded));
+        store
+            .queue
+            .push_back(work("replay", true, false, now + Duration::from_secs(8)));
+        assert_eq!(
+            runner.poll(now, &mut store, link(true, Some(12), false)),
+            Some(BleAction::WriteBrightness { value: 50 })
+        );
+        runner.on_write_ack(now, 0, &mut store);
+        runner.on_indicated(50, &mut store);
+        assert_eq!(store.results.last().map(|r| r.1), Some(Outcome::Succeeded));
+        store
+            .queue
+            .push_back(work("retry", false, false, now + Duration::from_secs(8)));
+        store.fail_records = 1;
+        assert_eq!(runner.poll(now, &mut store, link(true, None, false)), None);
+        assert_eq!(
+            runner.poll(now, &mut store, link(true, None, false)),
+            Some(BleAction::WriteBrightness { value: 50 })
+        );
+        assert!(
+            store
+                .results
+                .iter()
+                .any(|r| r.0 == "retry" && r.1 == Outcome::Accepted)
+        );
+        let _ = Action::SetBrightness(0);
+    }
+
+    #[test]
+    fn confirmation_and_recovery_deadlines_have_distinct_terminal_results() {
+        let now = Instant::now();
+        let mut runner = BleCommandRunner::new();
+        let mut store = MemoryStore::default();
+        store.queue.push_back(work(
+            "local-confirm",
+            false,
+            false,
+            now + Duration::from_secs(10),
+        ));
+        assert!(
+            runner
+                .poll(now, &mut store, link(true, None, false))
+                .is_some()
+        );
+        runner.on_write_ack(now, 0, &mut store);
+        runner.on_tick(
+            now + Duration::from_secs(6),
+            &mut store,
+            link(true, None, false),
+        );
+        assert_eq!(
+            store.results.last().map(|r| r.1),
+            Some(Outcome::Failed(Failure::ExecutionUncertain))
+        );
+
+        super::command::set_network_time(Some(1_797_000_000_000));
+        store.queue.push_back(work(
+            "cloud-expired-before",
+            false,
+            true,
+            now + Duration::from_secs(10),
+        ));
+        runner.poll(
+            now + Duration::from_secs(6),
+            &mut store,
+            link(true, None, false),
+        );
+        assert_eq!(store.results.last().map(|r| r.1), Some(Outcome::Expired));
+        store.queue.push_back(work(
+            "cloud-confirm",
+            false,
+            true,
+            now + Duration::from_secs(10),
+        ));
+        assert!(
+            runner
+                .poll(now, &mut store, link(true, None, false))
+                .is_some()
+        );
+        runner.on_write_ack(now, 0, &mut store);
+        runner.on_tick(
+            now + Duration::from_secs(6),
+            &mut store,
+            link(true, None, false),
+        );
+        assert_eq!(store.results.last().map(|r| r.1), Some(Outcome::Expired));
+        super::command::set_network_time(None);
+
+        store.queue.push_back(work(
+            "recovery-offline",
+            true,
+            false,
+            now + Duration::from_secs(30),
+        ));
+        runner.poll(now, &mut store, LinkState::default());
+        runner.on_tick(
+            now + Duration::from_secs(16),
+            &mut store,
+            LinkState::default(),
+        );
+        assert_eq!(
+            store.results.last().map(|r| r.1),
+            Some(Outcome::Failed(Failure::ExecutionUncertain))
+        );
+    }
+}
+
+#[cfg(test)]
+mod lan_command_tests {
+    use super::command::Action;
+    use super::management::{LanCommandError, parse_lan_command};
+    #[test]
+    fn parses_both_lan_actions_and_rejects_invalid_inputs() {
+        let (power, _) = parse_lan_command(br#"{"device_id":"zb_0102030405060708","endpoint":1,"action":"set_power","power":true}"#).unwrap();
+        assert_eq!(power.action, Action::SetPower(true));
+        let (brightness, _) = parse_lan_command(br#"{"device_id":"ble_010203040506","endpoint":1,"action":"set_brightness","brightness":50}"#).unwrap();
+        assert_eq!(brightness.action, Action::SetBrightness(50));
+        assert!(matches!(parse_lan_command(br#"{"device_id":"ble_010203040506","endpoint":1,"action":"set_brightness","brightness":101}"#), Err(LanCommandError::InvalidArgument)));
+        assert!(matches!(
+            parse_lan_command(br#"{"device_id":"ble_010203040506","endpoint":2,"action":"set_brightness","brightness":50}"#),
+            Err(LanCommandError::InvalidArgument)
+        ));
+        assert!(matches!(
+            parse_lan_command(
+                br#"{"device_id":"zb_0102030405060708","endpoint":1,"action":"set_power"}"#
+            ),
+            Err(LanCommandError::InvalidArgument)
+        ));
+        assert!(matches!(
+            parse_lan_command(br#"{"device_id":"zb_0102030405060708","endpoint":1,"action":"set_power","power":true,"timeout_ms":50}"#),
+            Err(LanCommandError::InvalidArgument)
+        ));
+        assert!(matches!(parse_lan_command(br#"{"device_id":"zb_0102030405060708","endpoint":1,"action":"set_brightness","brightness":50}"#), Err(LanCommandError::UnsupportedAction)));
+        assert!(matches!(
+            parse_lan_command(b"no json"),
+            Err(LanCommandError::InvalidArgument)
+        ));
     }
 }

@@ -25,14 +25,85 @@ fn network_time() -> std::sync::MutexGuard<'static, Option<(u64, Instant)>> {
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetPower {
+pub const MAX_BRIGHTNESS: u8 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Zigbee,
+    Ble,
+}
+
+impl crate::gateway::model::DeviceId {
+    pub fn protocol(self) -> Protocol {
+        match self {
+            Self::Zigbee(_) => Protocol::Zigbee,
+            Self::Ble(_) => Protocol::Ble,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Action {
+    SetPower(bool),
+    SetBrightness(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
     pub command_id: String,
     pub device: crate::gateway::model::DeviceId,
     pub endpoint: u8,
-    pub on: bool,
-    /// Backend-assigned expiry; local callers must pass None.
+    pub action: Action,
     pub expires_at_ms: Option<u64>,
+}
+
+impl Command {
+    pub fn set_power(
+        command_id: String,
+        device: crate::gateway::model::DeviceId,
+        endpoint: u8,
+        on: bool,
+        expires_at_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            command_id,
+            device,
+            endpoint,
+            action: Action::SetPower(on),
+            expires_at_ms,
+        }
+    }
+    pub fn set_brightness(
+        command_id: String,
+        device: crate::gateway::model::DeviceId,
+        endpoint: u8,
+        value: u8,
+        expires_at_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            command_id,
+            device,
+            endpoint,
+            action: Action::SetBrightness(value),
+            expires_at_ms,
+        }
+    }
+    pub fn is_valid(&self) -> bool {
+        !self.command_id.is_empty()
+            && self.command_id.len() <= MAX_COMMAND_ID_BYTES
+            && match (self.device, self.action) {
+                (crate::gateway::model::DeviceId::Zigbee(ieee), Action::SetPower(_)) => {
+                    ieee != [0; 8] && ieee != [0xff; 8] && (1..=240).contains(&self.endpoint)
+                }
+                (crate::gateway::model::DeviceId::Ble(mac), Action::SetBrightness(value)) => {
+                    mac != [0; 6]
+                        && mac != [0xff; 6]
+                        && self.endpoint == 1
+                        && value <= MAX_BRIGHTNESS
+                }
+                _ => false,
+            }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +132,7 @@ impl Outcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultEvent {
-    pub command: SetPower,
+    pub command: Command,
     pub outcome: Outcome,
 }
 
@@ -74,7 +145,7 @@ pub enum SubmitError {
 }
 
 pub struct Work {
-    pub command: SetPower,
+    pub command: Command,
     pub local_deadline: Option<Instant>,
     pub recovery: bool,
     pub was_accepted: bool,

@@ -65,6 +65,8 @@ tg://prov?v=1&gw=<gateway_id>&t=<token>
   - `{"state":"brightness","result":"applied","address":"...","value":N}`：已向亮度特征写入 `N`，并收到设备 Indicate 回执确认。
   - `{"state":"brightness","result":"failed","address":"...","value":N,"reason":"not_connected|unsupported|discover|subscribe|read|write|confirm"}`：控制失败；`value` 仅在写入失败时出现。
 
+网关的 BLE `set_brightness` 命令与 App 的 phone write 共用单一 GATT 写入通道。App 写入在 journal 写入进行或等待 Indicate 确认时返回 `busy`；phone 写入占用通道时，journal 命令等待到空闲或命令超时。新到的即时命令在终端未连接/未就绪时以 `DEVICE_OFFLINE` 终结。重启恢复先等待连接与初始亮度读取：目标已匹配则成功，不匹配则幂等重写并等待 Indicate。写出后超时或断开为 `EXECUTION_UNCERTAIN`（云命令到期则 `expired`）。
+
 ## 实现状态
 
 | 能力 | 状态 | 位置 |
@@ -77,7 +79,8 @@ tg://prov?v=1&gw=<gateway_id>&t=<token>
 | 状态页连接指示与 SNTP 校时 | Hardware Verified（拿到 IP 后 Wi-Fi 图标转正常，SNTP 同步后顶栏由开机时长切换为 UTC+8 `HH:MM` 墙钟） | `src/drivers/sys/clock.rs`、`src/ui/mod.rs`、`src/gateway/bus.rs` |
 | App 端扫码与 BLE 客户端 | Hardware Verified（独立 Flutter 工程 `../TinyGate-App`；Android 7.1.1 与 Android 16 实机验证：扫码/手动输入 → BLE 连接 → Wi-Fi 写入并显示 `online`/IP → 终端绑定显示“指令已下发”）；`tools/ble_prov_test.py` 是主机冒烟脚本 | `../TinyGate-App` |
 | 网关 BLE 终端扫描与点选连接 | Implemented / Hardware Verified（COM6 + S3 `TinyGate-LED-3ee4`：BLE 客户端连接网关后写 `scan` 收到 1 个兼容设备；写 `controller 3C:DC:75:72:3E:E6 public` 收到 `connected`；重复连接直接回 `connected`；`tools/ble_terminal_scan_test.py` 主机冒烟已实测） | `src/gateway/ble_scan.rs`、`src/gateway/provisioning_service.rs`、`src/drivers/radio/ble_provision.rs` |
-| 网关 BLE 控制器亮度控制 | Implemented / Hardware Verified（COM6 + S3：连接后读回 `reported 0`；写入 50/0/100 均收到 `applied`，S3 串口确认 duty 2048/0/4096） | `src/gateway/provisioning_service.rs`、`tools/ble_terminal_scan_test.py` |
+| 网关 BLE 控制器亮度控制（App phone write） | Implemented / Hardware Verified（COM6 + S3：写入 50/0/100 均收到 `applied`） | `src/gateway/provisioning_service.rs` |
+| BLE journal 控制器命令（Batch 2） | Implemented；Host Tested；Hardware Verified 待上板 | `src/gateway/ble_command.rs`、`src/gateway/provisioning_service.rs` |
 | App 端扫描列表、点选连接与亮度滑块 | Implemented / Build Verified（`flutter analyze`、`flutter test` 17 项、release APK 构建通过；待手机实机复测） | `../TinyGate-App` |
 | 配网凭据与 BLE 绑定持久化 | Implemented / Hardware Verified（Wi-Fi 凭据保存在 `tg_wifi` NVS；BLE 绑定保存在 `tg_ble` NVS；复位后日志出现 Wi-Fi 自动重连、BLE 自动重连 `TinyGate-LED-3ee4` 并读回 brightness 42） | `src/gateway/settings.rs`、`src/drivers/radio/wifi.rs`、`src/gateway/provisioning_service.rs` |
 | BLE 设备事件接入管理/上云 | Implemented / Hardware Verified（`/api/v1/devices` 出现 `ble_3cdc75723ee6` / brightness 42；MQTT 事件使本地后端自动登记 `protocol=ble` 设备） | `src/gateway/model.rs`、`src/gateway/provisioning_service.rs` |

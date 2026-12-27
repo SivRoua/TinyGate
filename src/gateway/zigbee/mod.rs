@@ -17,7 +17,7 @@ pub async fn coordinator_service() {
     let mut radio = Coordinator::new()
         .map_err(|err| warn!("Zigbee init: {err:#}"))
         .ok();
-    let mut service = Service::new(GlobalStore);
+    let mut service = Service::new(GlobalStore::zigbee());
     loop {
         if let Some(radio) = radio.as_mut() {
             match radio.status() {

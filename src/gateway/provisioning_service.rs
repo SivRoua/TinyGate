@@ -6,9 +6,9 @@
 //! IP the QR view is dismissed and the panel returns to the status page.
 use crate::drivers::radio::{ble_provision as ble, coex, connectivity, wifi};
 use crate::drivers::sys::{ClockSync, unix_seconds};
-use crate::gateway::ble_scan::{
-    self, ScanCollector, ScannedDevice, TerminalCommand, TerminalRole,
-};
+use crate::gateway::ble_command::{BleAction, BleCommandRunner, LinkState};
+use crate::gateway::ble_scan::{self, ScanCollector, ScannedDevice, TerminalCommand, TerminalRole};
+use crate::gateway::command::Store;
 use crate::gateway::model::{BRIGHTNESS, DeviceId, GatewayEvent, Value};
 use crate::gateway::settings::{BleBinding, BleStore};
 use crate::gateway::wifi_keepalive::{
@@ -165,9 +165,16 @@ struct TerminalControl {
     brightness: Option<u8>,
     queued_value: Option<u8>,
     writing: Option<u8>,
+    writing_owner: Option<WriteOwner>,
     write_request: Option<u32>,
     confirm_deadline: Option<Instant>,
     step_deadline: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteOwner {
+    Phone,
+    Journal,
 }
 
 impl TerminalControl {
@@ -184,6 +191,7 @@ impl TerminalControl {
             brightness: None,
             queued_value: None,
             writing: None,
+            writing_owner: None,
             write_request: None,
             confirm_deadline: None,
             step_deadline: Instant::now() + DISCOVERY_TIMEOUT,
@@ -261,14 +269,10 @@ fn pump_brightness(control: &mut TerminalControl, next_id: &mut u32) {
         return;
     }
     let request = next_gatt_id(next_id);
-    match ble::write(
-        control.connection,
-        control.value_handle,
-        &[value],
-        request,
-    ) {
+    match ble::write(control.connection, control.value_handle, &[value], request) {
         Ok(()) => {
             control.writing = Some(value);
+            control.writing_owner = Some(WriteOwner::Phone);
             control.write_request = Some(request);
             control.confirm_deadline = None;
             info!(
@@ -301,6 +305,8 @@ fn handle_control_gatt(
     event: ble::GattEvent,
     active: &mut Option<TerminalControl>,
     next_id: &mut u32,
+    runner: &mut BleCommandRunner,
+    store: &mut impl Store,
 ) {
     let Some(control) = active.as_mut() else {
         return;
@@ -401,7 +407,15 @@ fn handle_control_gatt(
             }
             if control.write_request == Some(request_id) {
                 control.write_request = None;
-                if status == 0 {
+                if control.writing_owner == Some(WriteOwner::Journal) {
+                    runner.on_write_ack(Instant::now(), status, store);
+                    if status == 0 {
+                        control.confirm_deadline = Some(Instant::now() + Duration::from_secs(5));
+                    } else {
+                        control.writing = None;
+                        control.writing_owner = None;
+                    }
+                } else if status == 0 {
                     control.confirm_deadline = Some(Instant::now() + BRIGHTNESS_CONFIRM_TIMEOUT);
                 } else {
                     fail_write(control, next_id, "write");
@@ -531,18 +545,37 @@ fn handle_control_gatt(
                 return;
             };
             control.brightness = Some(value);
-            if control.writing == Some(value) {
-                control.writing = None;
-                control.write_request = None;
-                control.confirm_deadline = None;
-                info!(
-                    "BLE brightness applied: {} value={value}",
-                    control.address
-                );
+            if control.writing_owner == Some(WriteOwner::Journal) {
+                runner.on_indicated(value, store);
+                if control.writing == Some(value) {
+                    control.writing = None;
+                    control.writing_owner = None;
+                    control.write_request = None;
+                    control.confirm_deadline = None;
+                }
                 if let Some(device) = control.device {
                     publish_brightness(device, value);
                 }
-                let text = ble_scan::brightness_json("applied", &control.address, Some(value), None);
+                let _ = ble::prov_notify(&ble_scan::brightness_json(
+                    "reported",
+                    &control.address,
+                    Some(value),
+                    None,
+                ));
+                if control.writing.is_none() {
+                    pump_brightness(control, next_id);
+                }
+            } else if control.writing == Some(value) {
+                control.writing = None;
+                control.writing_owner = None;
+                control.write_request = None;
+                control.confirm_deadline = None;
+                info!("BLE brightness applied: {} value={value}", control.address);
+                if let Some(device) = control.device {
+                    publish_brightness(device, value);
+                }
+                let text =
+                    ble_scan::brightness_json("applied", &control.address, Some(value), None);
                 let _ = ble::prov_notify(&text);
                 pump_brightness(control, next_id);
             } else if control.writing.is_none() {
@@ -562,7 +595,12 @@ fn handle_control_gatt(
     }
 }
 
-fn check_control_timeouts(active: &mut Option<TerminalControl>, next_id: &mut u32) {
+fn check_control_timeouts(
+    active: &mut Option<TerminalControl>,
+    next_id: &mut u32,
+    runner: &mut BleCommandRunner,
+    store: &mut impl Store,
+) {
     let Some(control) = active.as_mut() else {
         return;
     };
@@ -570,13 +608,24 @@ fn check_control_timeouts(active: &mut Option<TerminalControl>, next_id: &mut u3
         .confirm_deadline
         .is_some_and(|deadline| Instant::now() >= deadline)
     {
-        fail_write(control, next_id, "confirm");
+        match control.writing_owner {
+            Some(WriteOwner::Journal) => {
+                runner.on_tick(Instant::now(), store, LinkState::default());
+                if !runner.is_owning_write_lane() {
+                    control.writing = None;
+                    control.writing_owner = None;
+                    control.write_request = None;
+                    control.confirm_deadline = None;
+                    pump_brightness(control, next_id);
+                }
+            }
+            Some(WriteOwner::Phone) => fail_write(control, next_id, "confirm"),
+            None => control.confirm_deadline = None,
+        }
         return;
     }
-    if !matches!(
-        control.step,
-        ControlStep::Ready | ControlStep::Unsupported
-    ) && Instant::now() >= control.step_deadline
+    if !matches!(control.step, ControlStep::Ready | ControlStep::Unsupported)
+        && Instant::now() >= control.step_deadline
     {
         fail_control(control, "discover");
     }
@@ -589,16 +638,18 @@ fn handle_terminal(
     active: &mut Option<TerminalControl>,
     next_id: &mut u32,
     last_scan_devices: &[ScannedDevice],
+    journal_busy: bool,
 ) {
     info!("BLE provisioning: terminal write received");
     match ble_scan::parse_control(data) {
         Some(TerminalCommand::Scan) => start_scan(scan, pending_connect),
         Some(TerminalCommand::Brightness { address, value }) => {
             let display = ble_scan::display_address(address);
-            let Some(control) = active
-                .as_mut()
-                .filter(|control| control.address == display)
-            else {
+            if journal_busy {
+                brightness_failed(&display, Some(value), "busy");
+                return;
+            }
+            let Some(control) = active.as_mut().filter(|control| control.address == display) else {
                 warn!("BLE brightness rejected (not connected): {display} value={value}");
                 brightness_failed(&display, Some(value), "not_connected");
                 return;
@@ -636,11 +687,7 @@ fn handle_terminal(
                 ble_scan::address_type_name(address_type)
             );
             if scan.is_some() || pending_connect.is_some() {
-                let _ = ble::prov_notify(&ble_scan::terminal_json(
-                    "failed",
-                    Some(&display),
-                    None,
-                ));
+                let _ = ble::prov_notify(&ble_scan::terminal_json("failed", Some(&display), None));
                 return;
             }
             if let Some(control) = active.as_ref() {
@@ -665,25 +712,17 @@ fn handle_terminal(
                         ));
                     }
                 } else {
-                    let _ = ble::prov_notify(&ble_scan::terminal_json(
-                        "failed",
-                        Some(&display),
-                        None,
-                    ));
+                    let _ =
+                        ble::prov_notify(&ble_scan::terminal_json("failed", Some(&display), None));
                 }
                 return;
             }
             let Some(device) = ble_device_id(address) else {
-                let _ = ble::prov_notify(&ble_scan::terminal_json(
-                    "failed",
-                    Some(&display),
-                    None,
-                ));
+                let _ = ble::prov_notify(&ble_scan::terminal_json("failed", Some(&display), None));
                 return;
             };
             let scanned = last_scan_devices.iter().find(|scanned| {
-                scanned.address == address
-                    && (scanned.address_type & 1) == (address_type & 1)
+                scanned.address == address && (scanned.address_type & 1) == (address_type & 1)
             });
             let role = scanned.map_or(role, |scanned| scanned.role);
             let name = scanned.map_or_else(
@@ -715,11 +754,8 @@ fn handle_terminal(
                 }
                 Err(err) => {
                     warn!("BLE terminal connect: {err:#}");
-                    let _ = ble::prov_notify(&ble_scan::terminal_json(
-                        "failed",
-                        Some(&display),
-                        None,
-                    ));
+                    let _ =
+                        ble::prov_notify(&ble_scan::terminal_json("failed", Some(&display), None));
                 }
             }
         }
@@ -755,7 +791,7 @@ fn start_scan(scan: &mut Option<ScanCollector>, pending_connect: &Option<Pending
 }
 
 #[embassy_executor::task]
-pub async fn provisioning_task(name: String, ble_store: BleStore) {
+pub async fn provisioning_task(name: String, binding_store: BleStore) {
     wait_for_zigbee().await;
     if let Err(err) = ble::init() {
         warn!("BLE provisioning init: {err:#}");
@@ -792,6 +828,8 @@ pub async fn provisioning_task(name: String, ble_store: BleStore) {
     let mut scan: Option<ScanCollector> = None;
     let mut pending_connect: Option<PendingConnect> = None;
     let mut active_control: Option<TerminalControl> = None;
+    let mut ble_cmd = BleCommandRunner::new();
+    let mut ble_store = command::GlobalStore::ble();
     let mut next_gatt_id: u32 = 0;
     let mut last_scan_devices: Vec<ScannedDevice> = Vec::new();
     let mut saved_binding: Option<BleBinding> = None;
@@ -812,7 +850,7 @@ pub async fn provisioning_task(name: String, ble_store: BleStore) {
         Ok(None) => info!("No saved Wi-Fi credentials"),
         Err(err) => warn!("Saved Wi-Fi credentials unavailable: {err:#}"),
     }
-    if let Some(binding) = ble_store.load() {
+    if let Some(binding) = binding_store.load() {
         info!(
             "Saved BLE binding loaded: {} ({})",
             binding.name,
@@ -860,14 +898,21 @@ pub async fn provisioning_task(name: String, ble_store: BleStore) {
                         }
                     }
                 }
-                ble::KIND_TERMINAL => handle_terminal(
-                    &data,
-                    &mut scan,
-                    &mut pending_connect,
-                    &mut active_control,
-                    &mut next_gatt_id,
-                    &last_scan_devices,
-                ),
+                ble::KIND_TERMINAL => {
+                    let journal_busy = ble_cmd.is_owning_write_lane()
+                        || active_control
+                            .as_ref()
+                            .is_some_and(|c| c.writing_owner == Some(WriteOwner::Journal));
+                    handle_terminal(
+                        &data,
+                        &mut scan,
+                        &mut pending_connect,
+                        &mut active_control,
+                        &mut next_gatt_id,
+                        &last_scan_devices,
+                        journal_busy,
+                    );
+                }
                 _ => {}
             }
         }
@@ -925,6 +970,7 @@ pub async fn provisioning_task(name: String, ble_store: BleStore) {
                 ));
             }
             if let Some(control) = active_control.take() {
+                ble_cmd.on_disconnected(&mut ble_store);
                 if let Some(device) = control.device {
                     publish_presence(device, false);
                 }
@@ -955,7 +1001,7 @@ pub async fn provisioning_task(name: String, ble_store: BleStore) {
                                 address_type: pending.address_type,
                                 role: pending.role,
                             };
-                            ble_store.save(&binding);
+                            binding_store.save(&binding);
                             saved_binding = Some(binding);
                             ble_retry_delay = BLE_RETRY_MIN;
                             next_binding_retry = Instant::now() + Duration::from_secs(15);
@@ -998,6 +1044,7 @@ pub async fn provisioning_task(name: String, ble_store: BleStore) {
                         .is_some_and(|control| control.connection == connection)
                         && let Some(control) = active_control.take()
                     {
+                        ble_cmd.on_disconnected(&mut ble_store);
                         info!(
                             "BLE terminal disconnected: {} (conn {connection}, reason {reason})",
                             control.address
@@ -1014,7 +1061,13 @@ pub async fn provisioning_task(name: String, ble_store: BleStore) {
                     }
                 }
                 Ok(Some(event)) => {
-                    handle_control_gatt(event, &mut active_control, &mut next_gatt_id);
+                    handle_control_gatt(
+                        event,
+                        &mut active_control,
+                        &mut next_gatt_id,
+                        &mut ble_cmd,
+                        &mut ble_store,
+                    );
                 }
                 Ok(None) => break,
                 Err(err) => {
@@ -1024,7 +1077,52 @@ pub async fn provisioning_task(name: String, ble_store: BleStore) {
             }
         }
 
-        check_control_timeouts(&mut active_control, &mut next_gatt_id);
+        check_control_timeouts(
+            &mut active_control,
+            &mut next_gatt_id,
+            &mut ble_cmd,
+            &mut ble_store,
+        );
+
+        let link_state = active_control
+            .as_ref()
+            .map_or(LinkState::default(), |control| LinkState {
+                connected_device: control.device,
+                ready: control.step == ControlStep::Ready,
+                current_brightness: control.brightness,
+                phone_write_busy: control.writing_owner == Some(WriteOwner::Phone),
+            });
+        if let Some(BleAction::WriteBrightness { value }) =
+            ble_cmd.poll(Instant::now(), &mut ble_store, link_state)
+        {
+            if let Some(control) = active_control.as_mut() {
+                if control.writing.is_none() && control.step == ControlStep::Ready {
+                    let request = self::next_gatt_id(&mut next_gatt_id);
+                    match ble::write(control.connection, control.value_handle, &[value], request) {
+                        Ok(()) => {
+                            control.writing = Some(value);
+                            control.writing_owner = Some(WriteOwner::Journal);
+                            control.write_request = Some(request);
+                            control.confirm_deadline = None;
+                        }
+                        Err(_) => ble_cmd.on_write_submit_failed(&mut ble_store, link_state),
+                    }
+                } else {
+                    ble_cmd.on_write_submit_failed(&mut ble_store, link_state);
+                }
+            } else {
+                ble_cmd.on_write_submit_failed(&mut ble_store, link_state);
+            }
+        } else if !ble_cmd.is_owning_write_lane()
+            && let Some(control) = active_control.as_mut()
+            && control.writing_owner == Some(WriteOwner::Journal)
+        {
+            control.writing = None;
+            control.writing_owner = None;
+            control.write_request = None;
+            control.confirm_deadline = None;
+            pump_brightness(control, &mut next_gatt_id);
+        }
 
         if pending_connect
             .as_ref()

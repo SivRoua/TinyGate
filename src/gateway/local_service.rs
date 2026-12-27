@@ -6,13 +6,11 @@
 //! mDNS read never stalls the Zigbee/UI executors.
 use crate::drivers::radio::wifi;
 use crate::drivers::sys::unix_seconds;
-use crate::gateway::command::{self, SetPower, SubmitError};
+use crate::gateway::command::{self, SubmitError};
 use crate::gateway::management::{self, GatewayInfo};
-use crate::gateway::model::DeviceId;
 use crate::gateway::{bus, mdns, uplink};
 use embassy_time::{Duration, Ticker};
 use log::{info, warn};
-use serde::Deserialize;
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -166,60 +164,30 @@ fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
     }
 }
 
-#[derive(Deserialize)]
-struct CommandRequest {
-    device_id: String,
-    endpoint: u8,
-    action: String,
-    power: bool,
-    timeout_ms: Option<u64>,
-}
-
 fn handle_command(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
-    let request: CommandRequest = match serde_json::from_slice(body) {
-        Ok(request) => request,
-        Err(_) => {
+    let (mut command, timeout_ms) = match management::parse_lan_command(body) {
+        Ok(value) => value,
+        Err(management::LanCommandError::InvalidArgument) => {
             return write_json(
                 stream,
                 400,
                 &json!({"error": {"code": "INVALID_ARGUMENT", "message": "invalid JSON body"}}),
             );
         }
-    };
-    if request.action != "set_power" {
-        return write_json(
-            stream,
-            422,
-            &json!({"error": {"code": "UNSUPPORTED_ACTION", "message": "only set_power is supported"}}),
-        );
-    }
-    let timeout_ms = request.timeout_ms.unwrap_or(5000);
-    if !(100..=30_000).contains(&timeout_ms) || !(1..=240).contains(&request.endpoint) {
-        return write_json(
-            stream,
-            400,
-            &json!({"error": {"code": "INVALID_ARGUMENT", "message": "invalid endpoint or timeout_ms"}}),
-        );
-    }
-    let Ok(device) = request.device_id.parse::<DeviceId>() else {
-        return write_json(
-            stream,
-            400,
-            &json!({"error": {"code": "INVALID_ARGUMENT", "message": "invalid device_id"}}),
-        );
+        Err(management::LanCommandError::UnsupportedAction) => {
+            return write_json(
+                stream,
+                422,
+                &json!({"error": {"code": "UNSUPPORTED_ACTION", "message": "action does not match device protocol"}}),
+            );
+        }
     };
     let command_id = format!(
         "lan-{}-{}",
         unix_seconds().unwrap_or(0),
         COMMAND_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    let command = SetPower {
-        command_id: command_id.clone(),
-        device,
-        endpoint: request.endpoint,
-        on: request.power,
-        expires_at_ms: None,
-    };
+    command.command_id = command_id.clone();
     match command::submit_local(command, timeout_ms) {
         Ok(()) => write_json(
             stream,

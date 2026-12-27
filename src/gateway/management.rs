@@ -4,7 +4,8 @@
 //! has an IP. This module keeps the snapshot consumed by that API: gateway
 //! identity, network state, Zigbee readiness and the latest dynamic property
 //! values observed on the bus.
-use crate::gateway::model::{GatewayEvent, Property, Value};
+use crate::gateway::command::Command;
+use crate::gateway::model::{DeviceId, GatewayEvent, Property, Value};
 use serde::Serialize;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -13,6 +14,72 @@ use std::sync::{Mutex, MutexGuard};
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_HTTP_PORT: u16 = 8080;
 pub const FIRMWARE_VERSION: &str = "0.1.0";
+
+#[derive(Debug)]
+pub enum LanCommandError {
+    InvalidArgument,
+    UnsupportedAction,
+}
+
+pub fn parse_lan_command(body: &[u8]) -> Result<(Command, u64), LanCommandError> {
+    let value: Json = serde_json::from_slice(body).map_err(|_| LanCommandError::InvalidArgument)?;
+    let object = value.as_object().ok_or(LanCommandError::InvalidArgument)?;
+    let device_text = object
+        .get("device_id")
+        .and_then(Json::as_str)
+        .ok_or(LanCommandError::InvalidArgument)?;
+    let device = device_text
+        .parse::<DeviceId>()
+        .map_err(|_| LanCommandError::InvalidArgument)?;
+    let endpoint = object
+        .get("endpoint")
+        .and_then(Json::as_u64)
+        .and_then(|n| u8::try_from(n).ok())
+        .ok_or(LanCommandError::InvalidArgument)?;
+    let timeout = match object.get("timeout_ms") {
+        None => 5000,
+        Some(v) => v.as_u64().ok_or(LanCommandError::InvalidArgument)?,
+    };
+    if !(100..=30_000).contains(&timeout) || !(1..=240).contains(&endpoint) {
+        return Err(LanCommandError::InvalidArgument);
+    }
+    let action = object
+        .get("action")
+        .and_then(Json::as_str)
+        .ok_or(LanCommandError::InvalidArgument)?;
+    let id = "lan-pending".to_owned();
+    match action {
+        "set_power" => {
+            if !matches!(device, DeviceId::Zigbee(_)) {
+                return Err(LanCommandError::UnsupportedAction);
+            }
+            let on = object
+                .get("power")
+                .and_then(Json::as_bool)
+                .ok_or(LanCommandError::InvalidArgument)?;
+            Ok((Command::set_power(id, device, endpoint, on, None), timeout))
+        }
+        "set_brightness" => {
+            if !matches!(device, DeviceId::Ble(_)) {
+                return Err(LanCommandError::UnsupportedAction);
+            }
+            let level = object
+                .get("brightness")
+                .and_then(Json::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| *n <= 100)
+                .ok_or(LanCommandError::InvalidArgument)?;
+            if endpoint != 1 {
+                return Err(LanCommandError::InvalidArgument);
+            }
+            Ok((
+                Command::set_brightness(id, device, endpoint, level, None),
+                timeout,
+            ))
+        }
+        _ => Err(LanCommandError::UnsupportedAction),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]

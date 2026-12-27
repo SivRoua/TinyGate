@@ -4,7 +4,7 @@ use super::peer::Sighting;
 use super::pending::{Op, Pending, Receipt};
 use super::{ATTRIBUTE_VALUE, DISCOVERY_RETRY, ROUTE_RETRY, SEND_RETRY, Service};
 use crate::drivers::radio::zigbee_event::{Event, OnOffError, Radio, Target};
-use crate::gateway::command::{Failure, Outcome, Store, Work, utc_now};
+use crate::gateway::command::{Action, Failure, Outcome, Store, Work, utc_now};
 use crate::gateway::model::{POWER, Value};
 use embassy_time::Instant;
 use log::warn;
@@ -81,6 +81,18 @@ impl<S: Store> Service<S> {
         let Some(work) = self.store.next(false).or_else(|| self.store.next(true)) else {
             return;
         };
+        match work.command.action {
+            Action::SetPower(_)
+                if work.command.device.protocol() == crate::gateway::command::Protocol::Zigbee => {}
+            _ => {
+                self.complete(
+                    work.command.command_id,
+                    Outcome::Failed(Failure::UnsupportedAction),
+                    now,
+                );
+                return;
+            }
+        }
         let target = self.power_target(&work);
         let deadline = work.deadline();
 
@@ -237,7 +249,9 @@ impl<S: Store> Service<S> {
         };
         let target = command.target;
         let ieee = command.work.command.device.ieee();
-        let on = command.work.command.on;
+        let Action::SetPower(on) = command.work.command.action else {
+            return;
+        };
         let expires = command.expires;
         match radio.onoff(target, ieee, on, id) {
             Ok(()) => {
@@ -322,7 +336,13 @@ impl<S: Store> Service<S> {
                 }
             }
             Receipt::Attribute(attribute) => {
-                let expected = self.command.as_ref().map(|command| command.work.command.on);
+                let expected =
+                    self.command
+                        .as_ref()
+                        .and_then(|command| match command.work.command.action {
+                            Action::SetPower(on) => Some(on),
+                            _ => None,
+                        });
                 let outcome = match (expected, decode(&attribute)) {
                     (Some(on), Some((POWER, Value::Bool(actual)))) if on == actual => {
                         Outcome::Succeeded

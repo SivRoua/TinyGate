@@ -11,8 +11,8 @@
 
 | 类型 | endpoint | 属性 | 类型 / 单位 | 动作 |
 | --- | --- | --- | --- | --- |
-| BLE 执行模拟器 | `1` | `power` | boolean，无单位 | `set_power`，参数仅 `power: boolean` |
-| BLE LED 控制器（Gateway 直连） | `1` | `brightness` | number，`%`（0–100） | 当前由 App 经网关 BLE 会话写入 S3 GATT；云端/局域网命令动作尚未开放 |
+| Zigbee 执行器 | `1` | `power` | boolean，无单位 | `set_power`，参数仅 `power: boolean` |
+| BLE LED 控制器（Gateway 直连） | `1` | `brightness` | number，`%`（0–100） | App BLE 会话及网关命令 journal 均可写入 S3 GATT；动作 `set_brightness` 参数为整数 0–100 |
 | Zigbee 温度传感器 | 按实际 Endpoint | `temperature` | number，`degC` | 无 |
 | Zigbee 湿度传感器 | 按实际 Endpoint | `humidity` | number，`%RH` | 无 |
 | Zigbee 光照传感器 | 按实际 Endpoint | `illuminance` | number，`lux` | 无 |
@@ -60,7 +60,7 @@ queued → dispatched → accepted → succeeded
 - HTTP `Idempotency-Key` 必填，按用户与设备作用域保存至少 24 小时。同键同规范化请求返回原命令（202，即使命令已终结）；同键不同请求返回 409 `IDEMPOTENCY_CONFLICT`。幂等重放先于在线状态检查，但必须先鉴权。
 - 云端至网关重试保持同一 `command_id`、参数和有效期，不生成新命令。建议 1 秒后重试，之后每 2 秒重试，直到收到 accepted/终态或到期。
 - 网关以 `command_id` 去重，持久保存已接收状态和最后结果，至少保留至 expires_at_ms 后 10 分钟；重复请求重发已知结果，不创建第二次逻辑操作。同 ID 不同内容拒绝并记录协议错误。
-- 网关重启后不能确认未完成动作时，读取设备状态进行核对；无法核对则报告 failed / `EXECUTION_UNCERTAIN`，不盲目重放非幂等动作。首期只支持幂等 `set_power`。
+- 网关重启后不能确认未完成动作时，读取设备状态进行核对；无法核对则报告 failed / `EXECUTION_UNCERTAIN`，不盲目重放非幂等动作。首期支持幂等 `set_power` 与 `set_brightness`；BLE 恢复时先读回亮度，相同则直接成功，不同则重发目标亮度并等待 Indicate。
 
 ## 错误码
 
