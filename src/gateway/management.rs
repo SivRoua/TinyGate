@@ -50,8 +50,8 @@ pub fn parse_lan_command(body: &[u8]) -> Result<(Command, u64), LanCommandError>
     let id = "lan-pending".to_owned();
     match action {
         "set_power" => {
-            if !matches!(device, DeviceId::Zigbee(_)) {
-                return Err(LanCommandError::UnsupportedAction);
+            if matches!(device, DeviceId::Ble(_)) && endpoint != 2 {
+                return Err(LanCommandError::InvalidArgument);
             }
             let on = object
                 .get("power")

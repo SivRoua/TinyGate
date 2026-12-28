@@ -242,7 +242,14 @@ pub fn parse_gateway_command(
         _ => return Ok(reject("failed", "INVALID_ARGUMENT", "invalid endpoint")),
     };
     let action = match raw.action.as_str() {
-        "set_power" if matches!(device, DeviceId::Zigbee(_)) => {
+        "set_power" => {
+            if matches!(device, DeviceId::Ble(_)) && endpoint != 2 {
+                return Ok(reject(
+                    "failed",
+                    "INVALID_ARGUMENT",
+                    "BLE set_power endpoint must be 2",
+                ));
+            }
             let Some(on) = raw.params.get("power").and_then(Json::as_bool) else {
                 return Ok(reject(
                     "failed",
@@ -275,7 +282,7 @@ pub fn parse_gateway_command(
             };
             Action::SetBrightness(value)
         }
-        "set_power" | "set_brightness" => {
+        "set_brightness" => {
             return Ok(reject(
                 "failed",
                 "UNSUPPORTED_ACTION",

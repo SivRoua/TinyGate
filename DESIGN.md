@@ -190,3 +190,9 @@
   - Build Verified：`riscv32imac-esp-espidf` 编译通过（App 占分区 58.80%）。
   - Hardware Verified（ESP32-C6 Board3 + C6 Zigbee 节点 + S3 BLE 控制器 + Debian 暂存云）：TF 卡 4 GB 挂载、冷启动加载 2 条规则、光照自动调光、断网 6 条事件冷重启补传并压缩归零、LAN 与 Cloud 双向 Zigbee `set_power`（`0x0006`）回读确认、BLE `set_brightness` 控制、Board3 绿灯与 SoC 温度上板均实机通过。
   - 补充实机验证与优化：Board3 SW1 物理按键三态及外电 5V 拔电显示紧急告警并关机已实机通过；为降低翻页体感延迟，将双击判定窗口从 400 ms 收紧至 250 ms、按键轮询 20 ms、OLED 刷新周期 50 ms（差分跳过空闲写屏）。待完成项：切回正式云端 `39.107.159.76:8883` TLS 终验。（注：实物蜂鸣器位于 ESP32-S3 `GPIO21`，C6 节点已恢复为纯传感器固件。）
+
+### 2026-12-27 ESP32-S3 蜂鸣器（GPIO21）BLE EP2 联动支持
+
+- **契约设计**：在既有 S3 BLE 控制器服务 `6f1a1001-...` 下新增可选特征 `6f1a1003-...`（Read / Write / WriteNoRsp / Indicate，1 字节 `0=OFF / 1=ON`），映射为同一 BLE 设备的 **端点 2 `power` 属性与 `set_power` 动作**；旧版仅含亮度特征的 S3 节点向下兼容（EP2 缺失时回 `UnsupportedAction`）。
+- **网关改动（Rust 单侧，零 C 修改）**：扩展 `ble_scan.rs`、`command/model.rs`、`journal/format.rs`（v3 `BLE_DEVICE && !BRIGHTNESS && endpoint==2` 零格式升级兼容）、`ble_command.rs`（`WritePower` + `on_power_indicated`）、`provisioning_service.rs`（自动发现/订阅/初读 `6f1a1003`）、`management.rs`、`uplink/translate.rs` 与 `rules/parser.rs`（支持 TF 卡本地规则跨协议控制 `ble_*` 端点 2 蜂鸣器）。
+- **验证**：`tests/zigbee-host` 63/63 全通过；`TinyGate`（C6）与 `TinyGate-DemoClient/s3-controller`（S3）固件均编译通过，已实机烧录 ESP32-S3（`COM6`）与 C6 网关（`/dev/ttyACM0`，直连正式云端 `39.107.159.76:8883` TLS），通过正式云端 API 完成 EP1 LED 60% 调光与 EP2 `GPIO21` 蜂鸣器 `ON -> OFF` 双向回执验证（全部 `succeeded`）。

@@ -1,5 +1,6 @@
-//! Pure policy for the BLE controller brightness command and shared GATT write lane.
-use crate::gateway::command::{Action, Failure, Outcome, Store, Work};
+//! Pure policy for BLE controller commands (EP1 brightness & EP2 buzzer power)
+//! and the shared GATT write lane.
+use crate::gateway::command::{Action, Failure, Outcome, Protocol, Store, Work};
 use crate::gateway::model::DeviceId;
 use embassy_time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ const FINISH_RETRY_LIMIT: u8 = 30;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BleAction {
     WriteBrightness { value: u8 },
+    WritePower { on: bool },
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -17,7 +19,15 @@ pub struct LinkState {
     pub connected_device: Option<DeviceId>,
     pub ready: bool,
     pub current_brightness: Option<u8>,
+    pub power_ready: bool,
+    pub current_power: Option<bool>,
     pub phone_write_busy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BleTarget {
+    Brightness(u8),
+    Power(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +40,7 @@ enum Phase {
 
 struct Active {
     work: Work,
-    target: u8,
+    target: BleTarget,
     phase: Phase,
     deadline: Instant,
     recovery_deadline: Instant,
@@ -81,11 +91,17 @@ impl BleCommandRunner {
             };
             let target = match work.command.action {
                 Action::SetBrightness(v)
-                    if work.command.device.protocol() == crate::gateway::command::Protocol::Ble
+                    if work.command.device.protocol() == Protocol::Ble
                         && work.command.endpoint == 1
                         && v <= 100 =>
                 {
-                    v
+                    BleTarget::Brightness(v)
+                }
+                Action::SetPower(on)
+                    if work.command.device.protocol() == Protocol::Ble
+                        && work.command.endpoint == 2 =>
+                {
+                    BleTarget::Power(on)
                 }
                 _ => {
                     self.finish(
@@ -96,14 +112,23 @@ impl BleCommandRunner {
                     return None;
                 }
             };
-            if !work.recovery && (link.connected_device != Some(work.command.device) || !link.ready)
-            {
-                self.finish(
-                    store,
-                    work.command.command_id,
-                    Outcome::Failed(Failure::DeviceOffline),
-                );
-                return None;
+            if !work.recovery {
+                if link.connected_device != Some(work.command.device) || !link.ready {
+                    self.finish(
+                        store,
+                        work.command.command_id,
+                        Outcome::Failed(Failure::DeviceOffline),
+                    );
+                    return None;
+                }
+                if matches!(target, BleTarget::Power(_)) && !link.power_ready {
+                    self.finish(
+                        store,
+                        work.command.command_id,
+                        Outcome::Failed(Failure::UnsupportedAction),
+                    );
+                    return None;
+                }
             }
             let recovery_deadline = now + RECOVERY_TIMEOUT;
             let phase = if work.recovery {
@@ -143,16 +168,35 @@ impl BleCommandRunner {
                 );
                 return None;
             }
-            if link.connected_device != Some(active.work.command.device)
-                || !link.ready
-                || link.current_brightness.is_none()
-            {
+            if link.connected_device != Some(active.work.command.device) || !link.ready {
                 return None;
             }
-            if link.current_brightness == Some(active.target) {
-                let a = self.active.take()?;
-                self.finish(store, a.work.command.command_id, Outcome::Succeeded);
-                return None;
+            match active.target {
+                BleTarget::Brightness(target) => {
+                    let current = link.current_brightness?;
+                    if current == target {
+                        let a = self.active.take()?;
+                        self.finish(store, a.work.command.command_id, Outcome::Succeeded);
+                        return None;
+                    }
+                }
+                BleTarget::Power(target) => {
+                    if !link.power_ready {
+                        let a = self.active.take()?;
+                        self.finish(
+                            store,
+                            a.work.command.command_id,
+                            Outcome::Failed(Failure::UnsupportedAction),
+                        );
+                        return None;
+                    }
+                    let current = link.current_power?;
+                    if current == target {
+                        let a = self.active.take()?;
+                        self.finish(store, a.work.command.command_id, Outcome::Succeeded);
+                        return None;
+                    }
+                }
             }
             active.phase = Phase::WaitingLane;
         }
@@ -166,6 +210,15 @@ impl BleCommandRunner {
                 );
                 return None;
             }
+            if matches!(active.target, BleTarget::Power(_)) && !link.power_ready {
+                let a = self.active.take()?;
+                self.finish(
+                    store,
+                    a.work.command.command_id,
+                    Outcome::Failed(Failure::UnsupportedAction),
+                );
+                return None;
+            }
             if link.phone_write_busy {
                 return None;
             }
@@ -176,8 +229,9 @@ impl BleCommandRunner {
                 return None;
             }
             active.phase = Phase::Writing;
-            return Some(BleAction::WriteBrightness {
-                value: active.target,
+            return Some(match active.target {
+                BleTarget::Brightness(value) => BleAction::WriteBrightness { value },
+                BleTarget::Power(on) => BleAction::WritePower { on },
             });
         }
         None
@@ -215,7 +269,17 @@ impl BleCommandRunner {
     }
     pub fn on_indicated<S: Store>(&mut self, value: u8, store: &mut S) {
         if self.active.as_ref().is_some_and(|a| {
-            matches!(a.phase, Phase::Writing | Phase::Confirming { .. }) && a.target == value
+            matches!(a.phase, Phase::Writing | Phase::Confirming { .. })
+                && a.target == BleTarget::Brightness(value)
+        }) && let Some(a) = self.active.take()
+        {
+            self.finish(store, a.work.command.command_id, Outcome::Succeeded);
+        }
+    }
+    pub fn on_power_indicated<S: Store>(&mut self, on: bool, store: &mut S) {
+        if self.active.as_ref().is_some_and(|a| {
+            matches!(a.phase, Phase::Writing | Phase::Confirming { .. })
+                && a.target == BleTarget::Power(on)
         }) && let Some(a) = self.active.take()
         {
             self.finish(store, a.work.command.command_id, Outcome::Succeeded);
@@ -244,8 +308,10 @@ impl BleCommandRunner {
             .is_some_and(|a| now >= phase_deadline(a))
             && let Some(a) = self.active.take()
         {
-            let after_write = matches!(a.phase, Phase::Writing | Phase::Confirming { .. });
-            let outcome = timeout_outcome(&a.work, after_write);
+            let outcome = timeout_outcome(
+                &a.work,
+                matches!(a.phase, Phase::Writing | Phase::Confirming { .. }),
+            );
             self.finish(store, a.work.command.command_id, outcome);
         }
     }
@@ -255,7 +321,7 @@ impl BleCommandRunner {
             self.pending_finish = Some(PendingFinish {
                 id,
                 outcome,
-                retries: 0,
+                retries: 1,
                 retry_at: Instant::now() + Duration::from_secs(1),
                 exhausted: false,
             });

@@ -309,10 +309,10 @@ fn finalize_rule(raw: RawRule) -> Result<Rule, ParseError> {
             Action::SetBrightness(level as u8)
         }
         "set_power" => {
-            if action_device.ble_address().is_some() {
+            if action_device.ble_address().is_some() && action_endpoint != 2 {
                 return Err(ParseError::new(
                     line,
-                    format!("rule `{id}`: `set_power` requires a `zb_*` action_device"),
+                    format!("rule `{id}`: BLE `set_power` requires action_endpoint = 2"),
                 ));
             }
             Action::SetPower(as_bool(&action_val, line, "value")?)

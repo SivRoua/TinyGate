@@ -1294,6 +1294,7 @@ mod ble_command_tests {
             ready,
             current_brightness: brightness,
             phone_write_busy: busy,
+            ..LinkState::default()
         }
     }
 
@@ -1953,4 +1954,133 @@ fn bus_retains_all_five_properties_without_eviction() {
     assert!(names.contains(&"illuminance"));
     assert!(names.contains(&"brightness"));
     assert!(names.contains(&"power"));
+}
+
+
+#[test]
+fn ble_set_power_ep2_supported_across_journal_runner_lan_mqtt_and_rules() {
+    let ble = model::DeviceId::from_ble([0x3c, 0xdc, 0x75, 0x72, 0x3e, 0xe6]).unwrap();
+
+    // 1. Command validity: EP2 allowed, EP1 rejected for BLE set_power
+    let ok_cmd = command::Command::set_power("c-ble-bz".into(), ble, 2, true, Some(2000));
+    assert!(ok_cmd.is_valid());
+    let bad_ep = command::Command::set_power("c-ble-bad".into(), ble, 1, true, Some(2000));
+    assert!(!bad_ep.is_valid());
+
+    // 2. LAN HTTP parse
+    let lan_ok = br#"{"device_id":"ble_3cdc75723ee6","endpoint":2,"action":"set_power","power":true}"#;
+    let (parsed_lan, _) = management::parse_lan_command(lan_ok).unwrap();
+    assert_eq!(parsed_lan.endpoint, 2);
+    assert_eq!(parsed_lan.action, command::Action::SetPower(true));
+    let lan_bad = br#"{"device_id":"ble_3cdc75723ee6","endpoint":1,"action":"set_power","power":true}"#;
+    assert!(management::parse_lan_command(lan_bad).is_err());
+
+    // 3. MQTT parse
+    let mqtt_ok = br#"{"schema_version":1,"command_id":"cmd-bz-1","gateway_id":"gw-1","device_id":"ble_3cdc75723ee6","endpoint":"2","action":"set_power","params":{"power":true},"issued_at_ms":1000,"expires_at_ms":10000}"#;
+    let dec = uplink::translate::parse_gateway_command(mqtt_ok, "gw-1", Some(2000)).unwrap();
+    assert!(matches!(dec, uplink::translate::CommandDecision::Submit(ref c) if c.endpoint == 2 && c.action == command::Action::SetPower(true)));
+
+    // 4. Rules parser allows BLE set_power on EP2, rejects EP1
+    let toml_ok = r#"
+version = 1
+[[rule]]
+id = "high_temp_buzzer"
+trigger_device = "zb_c8da29fffe0b5a64"
+trigger_endpoint = 1
+trigger_property = "temperature"
+op = "gt"
+threshold = 30.0
+action_device = "ble_3cdc75723ee6"
+action_endpoint = 2
+action = "set_power"
+value = true
+"#;
+    let parsed_rules = rules::parse_rules(toml_ok).unwrap();
+    assert_eq!(parsed_rules.rules.len(), 1);
+    assert_eq!(parsed_rules.rules[0].action_endpoint, 2);
+    assert_eq!(parsed_rules.rules[0].action, command::Action::SetPower(true));
+}
+
+
+#[test]
+fn ble_command_runner_handles_ep2_power_write_and_unsupported_fallback() {
+    use ble_command::{BleAction, BleCommandRunner, LinkState};
+    use command::{Command, Failure, Outcome, Store, Work};
+    use embassy_time::{Duration, Instant};
+
+    struct OneShotStore {
+        work: Option<Work>,
+        outcomes: Vec<(String, Outcome)>,
+    }
+    impl Store for OneShotStore {
+        fn next(&mut self, recovery: bool) -> Option<Work> {
+            if recovery { return None; }
+            self.work.take()
+        }
+        fn record(&mut self, command_id: &str, outcome: Outcome) -> anyhow::Result<()> {
+            self.outcomes.push((command_id.to_string(), outcome));
+            Ok(())
+        }
+    }
+
+    let ble = model::DeviceId::from_ble([0x3c, 0xdc, 0x75, 0x72, 0x3e, 0xe6]).unwrap();
+    let now = Instant::now();
+
+    // Case A: S3 without 6f1a1003 buzzer characteristic -> fails cleanly with UnsupportedAction
+    let mut store = OneShotStore {
+        work: Some(Work {
+            command: Command::set_power("bz-unsup".into(), ble, 2, true, None),
+            local_deadline: Some(now + Duration::from_secs(5)),
+            recovery: false,
+            was_accepted: false,
+        }),
+        outcomes: Vec::new(),
+    };
+    let mut runner = BleCommandRunner::new();
+    let link_no_power = LinkState {
+        connected_device: Some(ble),
+        ready: true,
+        current_brightness: Some(50),
+        power_ready: false,
+        current_power: None,
+        phone_write_busy: false,
+    };
+    assert_eq!(runner.poll(now, &mut store, link_no_power), None);
+    assert_eq!(
+        store.outcomes,
+        vec![("bz-unsup".to_string(), Outcome::Failed(Failure::UnsupportedAction))]
+    );
+
+    // Case B: S3 with 6f1a1003 ready -> WritePower(true) -> ACK -> Indicate(true) -> Succeeded
+    let mut store = OneShotStore {
+        work: Some(Work {
+            command: Command::set_power("bz-ok".into(), ble, 2, true, None),
+            local_deadline: Some(now + Duration::from_secs(5)),
+            recovery: false,
+            was_accepted: false,
+        }),
+        outcomes: Vec::new(),
+    };
+    let mut runner = BleCommandRunner::new();
+    let link_with_power = LinkState {
+        connected_device: Some(ble),
+        ready: true,
+        current_brightness: Some(50),
+        power_ready: true,
+        current_power: Some(false),
+        phone_write_busy: false,
+    };
+    assert_eq!(
+        runner.poll(now, &mut store, link_with_power),
+        Some(BleAction::WritePower { on: true })
+    );
+    runner.on_write_ack(now, 0, &mut store);
+    runner.on_power_indicated(true, &mut store);
+    assert_eq!(
+        store.outcomes,
+        vec![
+            ("bz-ok".to_string(), Outcome::Accepted),
+            ("bz-ok".to_string(), Outcome::Succeeded),
+        ]
+    );
 }

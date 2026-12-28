@@ -288,7 +288,7 @@ impl ViewState {
             lines.push(format!("LED  {pct:.0}%"));
         }
         if let Some(Value::Bool(on)) = self.find_prop("power") {
-            lines.push(format!("ZB SW {}", if on { "ON" } else { "OFF" }));
+            lines.push(format!("BUZZ {}", if on { "ON" } else { "OFF" }));
         }
         // Fallback for any other custom property if space remains.
         for (prop, val) in self.latest.iter().flatten() {

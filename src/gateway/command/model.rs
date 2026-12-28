@@ -101,6 +101,9 @@ impl Command {
                         && self.endpoint == 1
                         && value <= MAX_BRIGHTNESS
                 }
+                (crate::gateway::model::DeviceId::Ble(mac), Action::SetPower(_)) => {
+                    mac != [0; 6] && mac != [0xff; 6] && self.endpoint == 2
+                }
                 _ => false,
             }
     }

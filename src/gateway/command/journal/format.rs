@@ -49,6 +49,12 @@ impl Stored {
                 }
             }
             (DeviceId::Ble(_), Action::SetBrightness(_)) => flags |= BLE_DEVICE | BRIGHTNESS,
+            (DeviceId::Ble(_), Action::SetPower(on)) => {
+                flags |= BLE_DEVICE;
+                if on {
+                    flags |= ON;
+                }
+            }
             _ => bail!("invalid device/action combination"),
         }
         let mut bytes = Vec::with_capacity(HEADER_BYTES + id.len());
@@ -63,6 +69,11 @@ impl Stored {
             (DeviceId::Ble(mac), Action::SetBrightness(value)) => {
                 bytes.extend_from_slice(&mac);
                 bytes.push(value);
+                bytes.push(0);
+            }
+            (DeviceId::Ble(mac), Action::SetPower(_)) => {
+                bytes.extend_from_slice(&mac);
+                bytes.push(0);
                 bytes.push(0);
             }
             _ => bail!("invalid device/action combination"),
@@ -138,12 +149,12 @@ impl Stored {
         let ble = flags & BLE_DEVICE != 0;
         let brightness = flags & BRIGHTNESS != 0;
         ensure!(
-            brightness == ble && !(brightness && flags & ON != 0),
+            !(!ble && brightness) && !(brightness && flags & ON != 0),
             "invalid action flags"
         );
         let endpoint = bytes[2];
         ensure!((1..=240).contains(&endpoint), "invalid command endpoint");
-        let (device, action) = if ble {
+        let (device, action) = if ble && brightness {
             ensure!(
                 endpoint == 1 && bytes[11] == 0 && bytes[10] <= 100,
                 "invalid BLE record"
@@ -151,6 +162,15 @@ impl Stored {
             (
                 DeviceId::from_ble(bytes[4..10].try_into()?).context("invalid BLE device ID")?,
                 Action::SetBrightness(bytes[10]),
+            )
+        } else if ble {
+            ensure!(
+                endpoint == 2 && bytes[10] == 0 && bytes[11] == 0,
+                "invalid BLE power record"
+            );
+            (
+                DeviceId::from_ble(bytes[4..10].try_into()?).context("invalid BLE device ID")?,
+                Action::SetPower(flags & ON != 0),
             )
         } else {
             (
@@ -230,6 +250,15 @@ mod tests {
             Some(55),
         )
     }
+    fn ble_power(id: String, on: bool) -> Command {
+        Command::set_power(
+            id,
+            DeviceId::from_ble([1, 2, 3, 4, 5, 6]).unwrap(),
+            2,
+            on,
+            Some(55),
+        )
+    }
     fn ble(id: String, value: u8) -> Command {
         Command::set_brightness(
             id,
@@ -258,6 +287,8 @@ mod tests {
             ble("ble-command".into(), 0),
             ble("ble-command".into(), 50),
             ble("ble-command".into(), 100),
+            ble_power("ble-bz-on".into(), true),
+            ble_power("ble-bz-off".into(), false),
             zigbee("x".repeat(128)),
         ] {
             let bytes = stored(command.clone()).encode().unwrap();

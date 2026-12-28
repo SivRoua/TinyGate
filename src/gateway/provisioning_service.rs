@@ -9,7 +9,7 @@ use crate::drivers::sys::{ClockSync, unix_seconds};
 use crate::gateway::ble_command::{BleAction, BleCommandRunner, LinkState};
 use crate::gateway::ble_scan::{self, ScanCollector, ScannedDevice, TerminalCommand, TerminalRole};
 use crate::gateway::command::Store;
-use crate::gateway::model::{BRIGHTNESS, DeviceId, GatewayEvent, Value};
+use crate::gateway::model::{BRIGHTNESS, DeviceId, GatewayEvent, POWER, Value};
 use crate::gateway::settings::{BleBinding, BleStore};
 use crate::gateway::wifi_keepalive::{
     Action as WifiAction, LinkSnapshot, WifiKeepalive, next_backoff,
@@ -58,6 +58,15 @@ fn publish_brightness(device: DeviceId, value: u8) {
         endpoint: 1,
         property: BRIGHTNESS,
         value: Value::Number(f32::from(value)),
+    });
+}
+
+fn publish_power(device: DeviceId, on: bool) {
+    bus::publish(GatewayEvent::Property {
+        device,
+        endpoint: 2,
+        property: POWER,
+        value: Value::Bool(on),
     });
 }
 
@@ -149,6 +158,8 @@ enum ControlStep {
     Descriptors(u32),
     Subscribe(u32),
     InitialRead(u32),
+    SubscribePower(u32),
+    InitialReadPower(u32),
     Ready,
     Unsupported,
 }
@@ -163,8 +174,12 @@ struct TerminalControl {
     value_handle: u16,
     cccd_handle: u16,
     brightness: Option<u8>,
+    power_value_handle: u16,
+    power_cccd_handle: u16,
+    power: Option<bool>,
     queued_value: Option<u8>,
     writing: Option<u8>,
+    writing_power: Option<bool>,
     writing_owner: Option<WriteOwner>,
     write_request: Option<u32>,
     confirm_deadline: Option<Instant>,
@@ -189,8 +204,12 @@ impl TerminalControl {
             value_handle: 0,
             cccd_handle: 0,
             brightness: None,
+            power_value_handle: 0,
+            power_cccd_handle: 0,
+            power: None,
             queued_value: None,
             writing: None,
+            writing_power: None,
             writing_owner: None,
             write_request: None,
             confirm_deadline: None,
@@ -227,6 +246,7 @@ fn fail_control(control: &mut TerminalControl, reason: &str) {
     control.step = ControlStep::Unsupported;
     control.queued_value = None;
     control.writing = None;
+    control.writing_power = None;
     control.write_request = None;
     control.confirm_deadline = None;
     brightness_failed(&control.address, None, reason);
@@ -258,7 +278,7 @@ fn begin_discovery(
 }
 
 fn pump_brightness(control: &mut TerminalControl, next_id: &mut u32) {
-    if control.step != ControlStep::Ready || control.writing.is_some() {
+    if control.step != ControlStep::Ready || control.writing.is_some() || control.writing_power.is_some() {
         return;
     }
     let Some(value) = control.queued_value.take() else {
@@ -346,13 +366,20 @@ fn handle_control_gatt(
             }
             if let ControlStep::Characteristics(request) = control.step
                 && request == request_id
-                && uuid.eq_ignore_ascii_case(ble_scan::BRIGHTNESS_CHAR_UUID)
             {
-                control.value_handle = handle;
-                info!(
-                    "BLE brightness characteristic found: {} handle={handle}",
-                    control.address
-                );
+                if uuid.eq_ignore_ascii_case(ble_scan::BRIGHTNESS_CHAR_UUID) {
+                    control.value_handle = handle;
+                    info!(
+                        "BLE brightness characteristic found: {} handle={handle}",
+                        control.address
+                    );
+                } else if uuid.eq_ignore_ascii_case(ble_scan::BUZZER_CHAR_UUID) {
+                    control.power_value_handle = handle;
+                    info!(
+                        "BLE buzzer characteristic found: {} handle={handle}",
+                        control.address
+                    );
+                }
             }
         }
         ble::GattEvent::Descriptor {
@@ -368,7 +395,17 @@ fn handle_control_gatt(
                 && request == request_id
                 && uuid.eq_ignore_ascii_case(ble_scan::CCCD_UUID)
             {
-                control.cccd_handle = handle;
+                let belongs_to_power = control.power_value_handle != 0
+                    && if control.power_value_handle > control.value_handle {
+                        handle > control.power_value_handle
+                    } else {
+                        handle > control.power_value_handle && handle < control.value_handle
+                    };
+                if belongs_to_power {
+                    control.power_cccd_handle = handle;
+                } else if control.cccd_handle == 0 {
+                    control.cccd_handle = handle;
+                }
             }
         }
         ble::GattEvent::Value {
@@ -395,6 +432,21 @@ fn handle_control_gatt(
                 let text =
                     ble_scan::brightness_json("reported", &control.address, Some(value), None);
                 let _ = ble::prov_notify(&text);
+            } else if let ControlStep::InitialReadPower(request) = control.step
+                && request == request_id
+                && handle == control.power_value_handle
+                && status == 0
+                && let Some(on) = ble_scan::parse_power_value(&data)
+            {
+                control.power = Some(on);
+                info!(
+                    "BLE buzzer reported: {} state={}",
+                    control.address,
+                    if on { "ON" } else { "OFF" }
+                );
+                if let Some(device) = control.device {
+                    publish_power(device, on);
+                }
             }
         }
         ble::GattEvent::OperationDone {
@@ -413,6 +465,7 @@ fn handle_control_gatt(
                         control.confirm_deadline = Some(Instant::now() + Duration::from_secs(5));
                     } else {
                         control.writing = None;
+                        control.writing_power = None;
                         control.writing_owner = None;
                     }
                 } else if status == 0 {
@@ -452,9 +505,14 @@ fn handle_control_gatt(
                         && control.value_handle < control.service_end
                     {
                         let next = next_gatt_id(next_id);
+                        let start_handle = if control.power_value_handle != 0 {
+                            control.value_handle.min(control.power_value_handle)
+                        } else {
+                            control.value_handle
+                        };
                         match ble::descriptors(
                             control.connection,
-                            control.value_handle,
+                            start_handle,
                             control.service_end,
                             next,
                         ) {
@@ -509,10 +567,26 @@ fn handle_control_gatt(
                 }
                 ControlStep::InitialRead(request) if request == request_id => {
                     if status == 0 {
+                        if control.power_value_handle != 0 && control.power_cccd_handle != 0 {
+                            let handle = control.power_cccd_handle;
+                            let next = next_gatt_id(next_id);
+                            match ble::subscribe(control.connection, handle, 2, next) {
+                                Ok(()) => {
+                                    control.step = ControlStep::SubscribePower(next);
+                                    control.step_deadline = Instant::now() + DISCOVERY_TIMEOUT;
+                                    return;
+                                }
+                                Err(err) => {
+                                    warn!("BLE buzzer subscribe submit (continuing brightness-only): {err:#}");
+                                    control.power_value_handle = 0;
+                                    control.power_cccd_handle = 0;
+                                }
+                            }
+                        }
                         control.step = ControlStep::Ready;
                         info!(
-                            "BLE terminal control ready: {} brightness={:?}",
-                            control.address, control.brightness
+                            "BLE terminal control ready: {} brightness={:?} buzzer={:?}",
+                            control.address, control.brightness, control.power
                         );
                         if control.brightness.is_none() {
                             brightness_failed(&control.address, None, "read");
@@ -522,6 +596,45 @@ fn handle_control_gatt(
                         fail_control(control, "read");
                     }
                 }
+                ControlStep::SubscribePower(request) if request == request_id => {
+                    if status == 0 {
+                        let handle = control.power_value_handle;
+                        let next = next_gatt_id(next_id);
+                        match ble::read(control.connection, handle, next) {
+                            Ok(()) => {
+                                control.step = ControlStep::InitialReadPower(next);
+                                control.step_deadline = Instant::now() + DISCOVERY_TIMEOUT;
+                            }
+                            Err(err) => {
+                                warn!("BLE buzzer read submit (continuing brightness-only): {err:#}");
+                                control.power_value_handle = 0;
+                                control.power_cccd_handle = 0;
+                                control.step = ControlStep::Ready;
+                                pump_brightness(control, next_id);
+                            }
+                        }
+                    } else {
+                        warn!("BLE buzzer subscribe failed (status={status}); continuing brightness-only");
+                        control.power_value_handle = 0;
+                        control.power_cccd_handle = 0;
+                        control.step = ControlStep::Ready;
+                        pump_brightness(control, next_id);
+                    }
+                }
+                ControlStep::InitialReadPower(request) if request == request_id => {
+                    if status != 0 {
+                        warn!("BLE buzzer initial read failed (status={status})");
+                    }
+                    control.step = ControlStep::Ready;
+                    info!(
+                        "BLE terminal control ready: {} brightness={:?} buzzer={:?}",
+                        control.address, control.brightness, control.power
+                    );
+                    if control.brightness.is_none() {
+                        brightness_failed(&control.address, None, "read");
+                    }
+                    pump_brightness(control, next_id);
+                }
                 _ => {}
             }
         }
@@ -530,10 +643,44 @@ fn handle_control_gatt(
             handle,
             data,
         } => {
-            if connection != control.connection
-                || control.value_handle == 0
-                || handle != control.value_handle
-            {
+            if connection != control.connection {
+                return;
+            }
+            if control.power_value_handle != 0 && handle == control.power_value_handle {
+                let Some(on) = ble_scan::parse_power_value(&data) else {
+                    warn!(
+                        "BLE buzzer indication rejected: {} len={}",
+                        control.address,
+                        data.len()
+                    );
+                    return;
+                };
+                control.power = Some(on);
+                info!(
+                    "BLE buzzer indicated: {} state={}",
+                    control.address,
+                    if on { "ON" } else { "OFF" }
+                );
+                if control.writing_owner == Some(WriteOwner::Journal) {
+                    runner.on_power_indicated(on, store);
+                    if control.writing_power == Some(on) {
+                        control.writing_power = None;
+                        control.writing_owner = None;
+                        control.write_request = None;
+                        control.confirm_deadline = None;
+                    }
+                    if let Some(device) = control.device {
+                        publish_power(device, on);
+                    }
+                    if control.writing.is_none() && control.writing_power.is_none() {
+                        pump_brightness(control, next_id);
+                    }
+                } else if let Some(device) = control.device {
+                    publish_power(device, on);
+                }
+                return;
+            }
+            if control.value_handle == 0 || handle != control.value_handle {
                 return;
             }
             let Some(value) = ble_scan::parse_brightness_value(&data) else {
@@ -613,6 +760,7 @@ fn check_control_timeouts(
                 runner.on_tick(Instant::now(), store, LinkState::default());
                 if !runner.is_owning_write_lane() {
                     control.writing = None;
+                    control.writing_power = None;
                     control.writing_owner = None;
                     control.write_request = None;
                     control.confirm_deadline = None;
@@ -1090,13 +1238,17 @@ pub async fn provisioning_task(name: String, binding_store: BleStore) {
                 connected_device: control.device,
                 ready: control.step == ControlStep::Ready,
                 current_brightness: control.brightness,
+                power_ready: control.power_value_handle != 0,
+                current_power: control.power,
                 phone_write_busy: control.writing_owner == Some(WriteOwner::Phone),
             });
-        if let Some(BleAction::WriteBrightness { value }) =
-            ble_cmd.poll(Instant::now(), &mut ble_store, link_state)
-        {
-            if let Some(control) = active_control.as_mut() {
-                if control.writing.is_none() && control.step == ControlStep::Ready {
+        match ble_cmd.poll(Instant::now(), &mut ble_store, link_state) {
+            Some(BleAction::WriteBrightness { value }) => {
+                if let Some(control) = active_control.as_mut()
+                    && control.writing.is_none()
+                    && control.writing_power.is_none()
+                    && control.step == ControlStep::Ready
+                {
                     let request = self::next_gatt_id(&mut next_gatt_id);
                     match ble::write(control.connection, control.value_handle, &[value], request) {
                         Ok(()) => {
@@ -1110,18 +1262,46 @@ pub async fn provisioning_task(name: String, binding_store: BleStore) {
                 } else {
                     ble_cmd.on_write_submit_failed(&mut ble_store, link_state);
                 }
-            } else {
-                ble_cmd.on_write_submit_failed(&mut ble_store, link_state);
             }
-        } else if !ble_cmd.is_owning_write_lane()
-            && let Some(control) = active_control.as_mut()
-            && control.writing_owner == Some(WriteOwner::Journal)
-        {
-            control.writing = None;
-            control.writing_owner = None;
-            control.write_request = None;
-            control.confirm_deadline = None;
-            pump_brightness(control, &mut next_gatt_id);
+            Some(BleAction::WritePower { on }) => {
+                if let Some(control) = active_control.as_mut()
+                    && control.writing.is_none()
+                    && control.writing_power.is_none()
+                    && control.step == ControlStep::Ready
+                    && control.power_value_handle != 0
+                {
+                    let request = self::next_gatt_id(&mut next_gatt_id);
+                    match ble::write(
+                        control.connection,
+                        control.power_value_handle,
+                        &[u8::from(on)],
+                        request,
+                    ) {
+                        Ok(()) => {
+                            control.writing_power = Some(on);
+                            control.writing_owner = Some(WriteOwner::Journal);
+                            control.write_request = Some(request);
+                            control.confirm_deadline = None;
+                        }
+                        Err(_) => ble_cmd.on_write_submit_failed(&mut ble_store, link_state),
+                    }
+                } else {
+                    ble_cmd.on_write_submit_failed(&mut ble_store, link_state);
+                }
+            }
+            None => {
+                if !ble_cmd.is_owning_write_lane()
+                    && let Some(control) = active_control.as_mut()
+                    && control.writing_owner == Some(WriteOwner::Journal)
+                {
+                    control.writing = None;
+                    control.writing_power = None;
+                    control.writing_owner = None;
+                    control.write_request = None;
+                    control.confirm_deadline = None;
+                    pump_brightness(control, &mut next_gatt_id);
+                }
+            }
         }
 
         if pending_connect
