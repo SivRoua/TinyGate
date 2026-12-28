@@ -36,15 +36,18 @@ pub async fn button_service_task() {
             match button.poll() {
                 Ok(Some(event)) => match event.kind {
                     "SHORT" => {
+                        bus::note_ui_activity();
                         let page = bus::next_ui_page();
                         info!("Button SHORT ({} ms): OLED page -> {page:?}", event.held_ms);
                     }
                     "DOUBLE" => {
+                        bus::note_ui_activity();
                         info!("Button DOUBLE: reopening Zigbee permit_join (60 s)");
                         zigbee::request_permit_join();
                         bus::set_ui_banner("ZB JOIN OPEN 60S", 4_000);
                     }
                     "LONG" => {
+                        bus::note_ui_activity();
                         let active = bus::toggle_provisioning_qr();
                         info!("Button LONG ({} ms): OLED QR active={active}", event.held_ms);
                     }

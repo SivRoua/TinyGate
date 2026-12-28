@@ -27,6 +27,8 @@ src/
     bus.rs                UI 最新快照和独立上云队列
     command/              跨协议命令词汇、Store seam 与持久化结果
     identity.rs           gateway_id、boot_counter、boot_id、seq
+    rules/                .tgc 容器(tgc) + 条件表达式 VM(vm) + TCA 引擎(engine)；.tgs 编译在 TinyGate-Server
+    storage/              TF 卡规则文件与离线事件 spool（单所有者任务）
     zigbee/               协调器任务 + 策略状态机
       service.rs          服务编排、状态分发与共享时序表
       service/            peer / pending / command / setup / decode
@@ -115,7 +117,7 @@ C 事件队列 ──> Zigbee 服务 ──> GatewayEvent ──┬─> UI 最�
 | M1 | Zigbee 接入观察、身份、UI 状态页 | `gateway/zigbee/`、`gateway/identity.rs`、`ui/` | Hardware Verified（C6 主板 + C6 温湿光照节点联调通过） |
 | M2 | Zigbee `set_power`、回读确认、命令去重与结果交付 | `gateway/command/`、`gateway/zigbee/` | Hardware Verified（LAN 与 Cloud MQTT 双向控制 C6 副板 On/Off `0x0006` 实机回读通过） |
 | M3 | Wi-Fi + MQTT 上云：events/status/commands/results、心跳、断网补传、重连在线同步 | `gateway/uplink/`、`drivers/radio/wifi.rs` | Hardware Verified（含断网 TF 卡缓存、冷重启回放 `replayed: true` 与压缩归零；已完成正式云端 `39.107.159.76:8883` TLS 1.2 实机联调验收） |
-| M4 | SD 上的 `rules.toml` 本地 TCA、离线队列持久化 | `gateway/rules/`、`gateway/storage/`、`drivers/board/sdcard.rs` | Hardware Verified（4 GB FAT32 TF 卡冷启动加载、光照触发自动调光与断网续传实机通过） |
+| M4 | SD 上的 `rules.tgc` 编译产物 + 条件表达式 VM 本地 TCA、离线队列持久化 | `gateway/rules/{tgc,vm,engine}.rs`、`gateway/storage/`、`drivers/board/sdcard.rs`；`.tgs` 编译器在 `TinyGate-Server/backend/rules` | `.tgc`/VM 为 Host Tested + 目标编译通过，待上板复测；原 TOML 版 M4 已 Hardware Verified |
 | M5 | BLE 控制器亮度命令 | `gateway/ble_command.rs`、`gateway/provisioning_service.rs`、`drivers/radio/ble_provision.rs` | Hardware Verified（ESP32-S3 BLE EP1 LED 调光 + EP2 `GPIO21` 蜂鸣器开关，经正式云端 TLS/局域网/规则全链路实机通过） |
 | 贯穿 | 掉电保持、物理按键交互、3 页 OLED、Board3 绿灯、芯片温度、配网 | `gateway/power*.rs`、`gateway/button_service.rs`、`ui/`、`drivers/board/{power,button,led,temperature}.rs` | Hardware Verified（Board3 上电防误关机、SW1 短按/双击/长按、3 页 OLED、绿灯、芯片温度，以及外电 5V 拔电告警卸载并自动关机均已实机验证；超容保持毫秒数未定量标定，不承诺具体时长） |
 

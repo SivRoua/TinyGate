@@ -1,11 +1,16 @@
-//! Local edge automation engine (M4): TOML subset parser + deterministic TCA state machine.
+//! Local edge automation engine (M4): compiled `.tgc` container, condition VM
+//! and deterministic TCA state machine.
+//!
+//! `.tgs` source is compiled to `.tgc` by the cloud backend
+//! (`TinyGate-Server/backend/rules`); the gateway only validates and executes
+//! `.tgc` artifacts.
 pub mod engine;
 pub mod model;
-pub mod parser;
+pub mod tgc;
+pub mod vm;
 
 pub use engine::RuleEngine;
 pub use model::{
-    CompareOp, DEFAULT_COOLDOWN_S, FiredAction, MAX_RULES, MAX_RULES_BYTES, ParseError, Rule,
-    RuleSet, RuleStatus, RULE_COMMAND_TIMEOUT_MS, Threshold, TriggerDevice,
+    CompareOp, DEFAULT_COOLDOWN_S, FiredAction, MAX_RULES, Rule, RuleSet, RuleStatus,
+    RULE_COMMAND_TIMEOUT_MS, TriggerDevice,
 };
-pub use parser::parse_rules;

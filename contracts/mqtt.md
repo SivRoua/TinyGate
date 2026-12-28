@@ -12,6 +12,8 @@
 | `/status` | 网关 → 后端 | 1 | true | GatewayStatus |
 | `/commands` | 后端 → 网关 | 1 | false | GatewayCommand |
 | `/command_results` | 网关 → 后端 | 1 | false | CommandResult |
+| `/rules` | 后端 → 网关 | 1 | false | GatewayRulesUpdate |
+| `/rules_result` | 网关 → 后端 | 1 | false | RulesResult |
 
 Schema 均在 `schemas/messages.schema.json#/$defs/名称`。QoS 确认仅为传输确认；MQTT PUBACK 不等于后端持久化或执行设备确认。业务语义以 command_results 和实际属性反馈为准。
 
@@ -42,13 +44,54 @@ Event.type 支持 property_reported、device_presence、alarm；data 结构随�
 - 后端以 event_id 唯一入库并记录 received_at_ms；若同 ID 不同内容（不含 replayed）则记录协议错误。
 - **v1 补传保证范围**：QoS 1 PUBACK 后网关可将缓存标记已传送，保证到 Broker，不保证后端已入库。后端使用持久订阅与数据库去重降低丢失风险。如验收要求端到端持久化确认，须先扩展业务 ACK Topic/Schema，再删除缓存；不得宣称现有机制实现端到端无损。
 
+## 规则编译产物下发
+
+云端/管理端使用 `TinyGate-Server/backend/rules` 编译器将 `tgscript-v1` 源码（`.tgs`）编译为二进制 `.tgc` 产物，再通过 `/rules` 全量下发给网关；网关只校验和执行 `.tgc`，保存为 TF 卡 `/sdcard/rules.tgc`。脚本语法、`.tgc` 容器格式与 VM 语义见 [`docs/rules-script.md`](../docs/rules-script.md)。
+
+`/rules` 消息（不 retained，QoS 1）：
+
+```json
+{
+  "schema_version": 1,
+  "gateway_id": "gw_01",
+  "ruleset_id": "rules-20261228-01",
+  "revision": 3,
+  "format": "tgc-v1",
+  "content": "VEdDMQEBAAAAAg9kYXJrX2F1dG9fbGlnaHQBKABpbGx1bWluYW5jZSh6Yl9jOGRhMjlmZmZlMGI1YTY0OjEpIDwgNTAwCgAAAAICPNx1cj7mAVADAQEBAAD6QwFkWgv+/ynayAECAgABAAMCAwEBAQAAEUQBZFoL/v8p2sgBAgIAAQADBQ9icmlnaHRfYXV0b19vZmYBKQBpbGx1bWluYW5jZSh6Yl9jOGRhMjlmZmZlMGI1YTY0OjEpID4gMTIwMAoAAAACAjzcdXI+5gEAAwEBAQAAlkQBZFoL/v8p2sgBAgIAAQADBAMBAQEAgIlEAWRaC/7/KdrIAQICAAEAAwP5rlpp"
+}
+```
+
+- `ruleset_id` 为 1～128 字符不透明 ID；`revision` 为后端单调递增整数（服务端当前使用毫秒时间戳）。
+- `format` 固定为 `tgc-v1`；`content` 为标准带填充 base64 编码的 `.tgc` 二进制，解码后远程上限 4 KiB（本地 TF 卡文件上限 7 KiB）。`.tgc` 含魔数 `TGC1`、格式版本、CRC32、规则与字节码程序边界；不合法版本、校验和、索引、动作或设备 ID 都会被拒绝。
+- 网关按 `gateway_id`、`format`、base64 与 `.tgc` 长度校验信封，再解码校验 `.tgc`。只有产物通过校验、写入 TF 卡并回读成功后才热加载并回 `applied`。
+- `persisted` 为 `true` 要求 SD 卡已挂载且写入成功；SD 卡不可用时拒绝更新并保留旧规则，不降级为仅内存。
+- 相同 `.tgc` 字节重复下发（QoS 1 重复投递或重连重发）不重复写卡，直接回 `applied`。
+- 校验或存储失败保持旧规则继续运行，并在 `/rules_result` 返回 `rejected` 与错误码：`INVALID_ARGUMENT`、`PAYLOAD_TOO_LARGE`、`INVALID_RULES`、`STORAGE_UNAVAILABLE`、`STORAGE_ERROR`、`BUSY`、`UNAVAILABLE`。
+
+`/rules_result` 消息：
+
+```json
+{
+  "schema_version": 1,
+  "gateway_id": "gw_01",
+  "ruleset_id": "rules-20261228-01",
+  "revision": 3,
+  "status": "applied",
+  "persisted": true,
+  "rule_count": 1,
+  "error": null
+}
+```
+
+拒绝时 `status` 为 `rejected`，`error` 为 `{ "code": "...", "message": "..." }`。
+
 ## 初始设备目录
 
 后端从已注册设备配置获得稳定 ID、名称和 capabilities；本版不定义自动发现/绑定消息。联调先预置 gw_01、actuator_01、actuator_02 和 sensor_01。MQTT 事件仅引用已登记且属于该网关的设备，未知设备不能自动获得控制权限。
 
 课程项目中 TinyGate 只作为 BLE/Zigbee 边缘设备的中转翻译层：`TinyGate-Server` 的配套改动在设备首次有效事件到达时，按 `gateway_id` 自动登记子设备并动态补齐属性能力（`power` 暴露 `set_power`，BLE LED 控制器暴露 `set_brightness`，传感器只读）。见服务端 PR `Course-Project---IoT-Communications#1`。
 
-## 实现状态（2026-12-15）
+## 实现状态（2026-12-28）
 
 | 能力 | 状态 | 位置 / 说明 |
 | --- | --- | --- |
@@ -58,5 +101,8 @@ Event.type 支持 property_reported、device_presence、alarm；data 结构随�
 | MQTT 3.1.1 QoS1 客户端（无第三方 MQTT crate） | Implemented；Host Tested（mock broker）；Hardware Verified（本地 TCP 与远端 8883 TLS） | `src/gateway/uplink/{mqtt,client}.rs`、`server_ca.pem` |
 | 断网持久缓存与 `replayed=true` 补传 | Planned（当前仅 16 条内存 outbox） | 见 `docs/known-issues.md` |
 | BLE 控制器亮度命令 | Implemented；Host Tested；Hardware Verified 待上板 | `gateway/ble_command.rs`、`provisioning_service.rs` |
+| 规则脚本编译器 `.tgs → .tgc`（服务端） | Implemented；Go Host Tested（解析/类型检查/编码/解码/与 Rust 字节一致 fixture） | `TinyGate-Server/backend/rules/`、`cmd/rulec/` |
+| `.tgc` 容器、条件表达式 VM 与 TF 卡持久化 | Implemented；Host Tested；`cargo check --target riscv32imac-esp-espidf` 通过；Hardware Verified 待上板 | `gateway/rules/{tgc,vm,engine}.rs`、`gateway/storage/` |
+| `/rules`、`/rules_result` 远程规则下发（`tgc-v1` base64） | Implemented；Host Tested（消息校验、回执构造、跨语言 fixture）；Hardware Verified 待上板 | `gateway/uplink/{mod,translate}.rs`、`gateway/storage/` |
 
 远端部署注意：Broker 需为 `tinygate-dev` 配置独立账号并按契约限制 topic ACL；固件通过 `TG_MQTT_HOST/PORT/TLS/USER/PASS` 编译期环境变量注入连接参数（默认 `39.107.159.76:8883` TLS，证书固定为 `TinyGate-CA`）。

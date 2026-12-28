@@ -18,7 +18,16 @@ pub(crate) struct Display {
 impl Display {
     pub(crate) fn new() -> Result<Self> {
         let lease = Lease::acquire(&OWNED, "OLED")?;
-        if let Err(err) = check(unsafe { sys::tg_display_init() }, "OLED init") {
+        let config = sys::tg_display_config_t {
+            sda_gpio: sys::CONFIG_TG_DISPLAY_SDA_GPIO as i32,
+            scl_gpio: sys::CONFIG_TG_DISPLAY_SCL_GPIO as i32,
+            clock_hz: 400_000,
+            address: sys::CONFIG_TG_DISPLAY_ADDRESS as u8,
+        };
+        if let Err(err) = check(
+            unsafe { sys::tg_display_init_with_config(&config) },
+            "OLED init",
+        ) {
             // C leaves cleanup to `tg_display_deinit`; keep the lease unless it
             // can confirm the I2C device and bus are gone.
             lease.release_if_clean(unsafe { sys::tg_display_deinit() });
@@ -41,11 +50,13 @@ impl Display {
         Ok(address)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn clear(&mut self) -> Result<()> {
         self.ensure()?;
         check(unsafe { sys::tg_display_clear() }, "OLED clear")
     }
 
+    #[allow(dead_code)]
     pub(crate) fn write_line(&mut self, row: u8, text: &str) -> Result<()> {
         self.ensure()?;
         let text = encode_display_text(text)?;
@@ -71,6 +82,7 @@ impl Display {
     }
 
     /// Send the whole framebuffer to the panel.
+    #[allow(dead_code)]
     pub(crate) fn flush(&mut self) -> Result<()> {
         self.ensure()?;
         check(unsafe { sys::tg_display_flush() }, "OLED flush")
@@ -95,6 +107,7 @@ impl_driver_drop!(Display);
 /// space (single bytes 0x80..0xFF, paired halves form 11x7 icons); all other
 /// text passes through as UTF-8 and unknown code points render as '?'.
 /// Returns Err on interior NUL, mirroring `CString::new`.
+#[allow(dead_code)]
 fn encode_display_text(text: &str) -> Result<CString> {
     let mut bytes = Vec::with_capacity(text.len());
     for ch in text.chars() {

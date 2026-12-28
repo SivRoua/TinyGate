@@ -17,6 +17,7 @@ pub type RulesReceiver = Receiver<'static, CriticalSectionRawMutex, GatewayEvent
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum UiPage {
     #[default]
+    Home,
     Overview,
     Network,
     Storage,
@@ -25,9 +26,10 @@ pub enum UiPage {
 impl UiPage {
     pub fn next(self) -> Self {
         match self {
+            Self::Home => Self::Overview,
             Self::Overview => Self::Network,
             Self::Network => Self::Storage,
-            Self::Storage => Self::Overview,
+            Self::Storage => Self::Home,
         }
     }
 }
@@ -61,6 +63,8 @@ pub struct UiSnapshot {
     pub latest: [Option<(Property, Value)>; LATEST_SLOTS],
     /// The provisioning QR owns the panel while this is true.
     pub provisioning_active: bool,
+    /// Short press on the full-screen QR switches to the provisioning code page.
+    pub provisioning_code_view: bool,
     /// Active OLED page cycled by short-pressing the physical button.
     pub page: UiPage,
     /// SD card & local automation rule status shown on the Storage page.
@@ -70,6 +74,7 @@ pub struct UiSnapshot {
     pub rules_fired: u32,
     pub offline_pending_bytes: u32,
     pub offline_replayed: u32,
+    pub offline_dropped: u32,
     /// Supercapacitor mains-loss monitor state.
     pub power_state: PowerUiState,
     /// ESP32-C6 internal die temperature (Celsius) and free heap (KiB).
@@ -78,6 +83,8 @@ pub struct UiSnapshot {
     /// Transient status banner (e.g. `ZB JOIN OPEN 60S`) and its expiry tick.
     pub banner: Option<&'static str>,
     pub banner_until_ms: u64,
+    /// Incremented on every handled physical button event; resets UI idle timer.
+    pub activity_seq: u32,
 }
 
 impl Default for UiSnapshot {
@@ -92,18 +99,21 @@ impl Default for UiSnapshot {
             peer: None,
             latest: [None; LATEST_SLOTS],
             provisioning_active: false,
-            page: UiPage::Overview,
+            provisioning_code_view: false,
+            page: UiPage::Home,
             sd_mounted: false,
             sd_mib: 0,
             rule_count: 0,
             rules_fired: 0,
             offline_pending_bytes: 0,
             offline_replayed: 0,
+            offline_dropped: 0,
             power_state: PowerUiState::Unavailable,
             soc_temp_c: None,
             free_heap_kb: 0,
             banner: None,
             banner_until_ms: 0,
+            activity_seq: 0,
         }
     }
 }
@@ -118,18 +128,21 @@ static UI: Mutex<CriticalSectionRawMutex, Cell<UiSnapshot>> = Mutex::new(Cell::n
     peer: None,
     latest: [None; LATEST_SLOTS],
     provisioning_active: false,
-    page: UiPage::Overview,
+    provisioning_code_view: false,
+    page: UiPage::Home,
     sd_mounted: false,
     sd_mib: 0,
     rule_count: 0,
     rules_fired: 0,
     offline_pending_bytes: 0,
     offline_replayed: 0,
+    offline_dropped: 0,
     power_state: PowerUiState::Unavailable,
     soc_temp_c: None,
     free_heap_kb: 0,
     banner: None,
     banner_until_ms: 0,
+    activity_seq: 0,
 }));
 static UPLINK: Channel<CriticalSectionRawMutex, GatewayEvent, CAPACITY> = Channel::new();
 static UPLINK_DROPPED: AtomicU32 = AtomicU32::new(0);
@@ -187,30 +200,57 @@ pub fn ui_snapshot() -> UiSnapshot {
 }
 
 pub fn set_provisioning_active(active: bool) {
-    update(|state| state.provisioning_active = active);
+    update(|state| {
+        if state.provisioning_active != active {
+            state.provisioning_code_view = false;
+        }
+        state.provisioning_active = active;
+    });
 }
 
 pub fn toggle_provisioning_qr() -> bool {
     let mut next = false;
     update(|state| {
         state.provisioning_active = !state.provisioning_active;
+        state.provisioning_code_view = false;
         next = state.provisioning_active;
     });
     next
 }
 
 pub fn next_ui_page() -> UiPage {
-    let mut page = UiPage::Overview;
+    let mut page = UiPage::Home;
     update(|state| {
         if state.provisioning_active {
-            state.provisioning_active = false;
-            state.page = UiPage::Overview;
+            if !state.provisioning_code_view {
+                state.provisioning_code_view = true;
+            } else {
+                state.provisioning_active = false;
+                state.provisioning_code_view = false;
+                state.page = UiPage::Overview;
+            }
         } else {
             state.page = state.page.next();
         }
         page = state.page;
     });
     page
+}
+
+/// Return the normal page cycle to HOME (used by the 30 s idle timeout).
+pub fn return_home() -> bool {
+    let mut changed = false;
+    update(|state| {
+        if !state.provisioning_active && state.page != UiPage::Home {
+            state.page = UiPage::Home;
+            changed = true;
+        }
+    });
+    changed
+}
+
+pub fn note_ui_activity() {
+    update(|state| state.activity_seq = state.activity_seq.wrapping_add(1));
 }
 
 pub fn set_wifi_ready(ready: bool) {
@@ -251,6 +291,7 @@ pub fn set_storage_ui(
     rules_fired: u32,
     offline_pending_bytes: u32,
     offline_replayed: u32,
+    offline_dropped: u32,
 ) {
     update(|state| {
         state.sd_mounted = sd_mounted;
@@ -259,6 +300,7 @@ pub fn set_storage_ui(
         state.rules_fired = rules_fired;
         state.offline_pending_bytes = offline_pending_bytes;
         state.offline_replayed = offline_replayed;
+        state.offline_dropped = offline_dropped;
     });
 }
 

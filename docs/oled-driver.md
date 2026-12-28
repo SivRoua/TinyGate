@@ -30,7 +30,7 @@ Wi-Fi/BLE 示例完成，运行时间持续递增且未再次出现启动冲突�
 使用支持 3.3 V 的四线 I²C SSD1306 模块，分辨率为 128×64，使用内置电荷泵，无独立 RESET。
 Board3 PCB 上没有 OLED 的外接上拉电阻。驱动保留 ESP32-C6 内部弱上拉，稳定通信还依赖模块上合适的上拉和实测的 SDA/SCL 上升沿。外加上拉时应接到 `3V3_PERIPH`，并计入模块已有上拉的并联电阻。
 
-默认设备时钟为 100 kHz，先探测 7 位地址 `0x3C`。仅在收到 `ESP_ERR_NOT_FOUND` 时再探测 `0x3D`，超时等其他错误直接中止初始化。I²C ACK 只能确认设备应答，需另行核对控制器与分辨率。
+C 侧 `tg_display_init()` 默认设备时钟为 100 kHz；主线 Rust UI 通过 `tg_display_init_with_config()` 使用 **400 kHz 满速**（Kconfig 引脚不变，需模块上拉支持），先探测 7 位地址 `0x3C`。仅在收到 `ESP_ERR_NOT_FOUND` 时再探测 `0x3D`，超时等其他错误直接中止初始化。I²C ACK 只能确认设备应答，需另行核对控制器与分辨率。
 
 旧板仍可在 `TinyGate OLED` Kconfig 菜单中将 `TG_DISPLAY_SDA_GPIO` 和 `TG_DISPLAY_SCL_GPIO` 分别设为 `20`、`19`。使用 Cargo 时，可用板型专用的 defaults 文件覆盖这两个值，并随项目默认配置一起加载：
 
@@ -96,7 +96,7 @@ Rust 门面用 `Lease` 限制为单一所有者，装配完成后由 UI 任务�
 
 ## Rust 使用
 
-主线 UI 通过 `Display::write_line()` 和 `Display::flush_page()` 更新状态页。三行便捷接口 `tg_display_show_status()` 继续供 C 调用者使用。初始化失败时网关继续运行。当前 Rust UI 日志仍写有旧板引脚，联调时以 `tg_display` 的 `SSD1306 init` 日志打印的实际 SDA/SCL 为准。
+主线 UI 在 `src/ui/render.rs` 内合成 128×64 单色帧缓冲（大号日期时间、状态页、图标与横向滑动/缓动动画），再通过 `Display::set_pixel()` + `Display::flush_page()` 只刷新变化的页；QR 也走同一帧缓冲。三行便捷接口 `tg_display_show_status()` 继续供 C 调用者使用。初始化失败时网关继续运行。当前 Rust UI 日志仍写有旧板引脚，联调时以 `tg_display` 的 `SSD1306 init` 日志打印的实际 SDA/SCL/clock 为准。
 
 ## 验证与运行
 

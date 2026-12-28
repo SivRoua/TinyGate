@@ -30,7 +30,7 @@ C 驱动 / BLE 执行设备 ←→ Rust 网关 ← MQTT/JSON → 后端 ← HTTP
 4. JSON 使用原生 boolean/number；不发送 NaN/Infinity。不用空字符串表示缺失。Schema 的 `required` 决定必填，类型中的 `null` 决定能否为空。
 5. API 列表使用 `data.items`、`data.next_cursor`；无下一页时游标为 `null`。`limit` 为 1～100，默认 20；游标不透明且绑定筛选条件。
 6. 错误按 HTTP 状态码与稳定 `error.code` 处理，`message` 仅用于展示。不要将所有错误包装为 HTTP 200。
-7. 建议 v1 单条 MQTT JSON 上限 8192 字节（UTF-8 字节数），接收方超限拒绝并记录；大型规则文件另行约定分片/下载协议。本版本不定义规则更新、登录流程、历史分析和 Webhook API。
+7. 建议 v1 单条 MQTT JSON 上限 8192 字节（UTF-8 字节数），接收方超限拒绝并记录；规则由服务端编译器把 `.tgs` 编译为 `.tgc`，通过 `/rules` 以 `tgc-v1` base64 全量下发（远程 tgc 上限 4 KiB，见 `mqtt.md`），不做分片。本版本不定义登录流程、历史分析和 Webhook API。
 
 ## 分工与变更流程
 

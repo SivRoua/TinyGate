@@ -2,7 +2,7 @@
 //! telemetry spool & `replayed: true` replay bridge (4.2).
 //!
 //! One embassy task (`rules_service_task`) exclusively owns the mounted
-//! [`SdCard`] handle, `/sdcard/rules.toml`, and `/sdcard/offline.jsonl`.
+//! [`SdCard`] handle, `/sdcard/rules.tgc`, and `/sdcard/offline.jsonl`.
 //! Both the HTTP thread and the MQTT uplink thread interact strictly through
 //! bounded queues/slots with zero concurrent FatFs access.
 pub mod files;
@@ -11,7 +11,8 @@ pub mod spool;
 use crate::drivers::board::sdcard::{CardInfo, SdCard};
 use crate::gateway::bus;
 use crate::gateway::command::{self, Command, SubmitError};
-use crate::gateway::rules::{self, RULE_COMMAND_TIMEOUT_MS, RuleEngine, RuleSet, RuleStatus};
+use crate::gateway::rules::tgc::{self, MAX_TGC_BYTES};
+use crate::gateway::rules::{RULE_COMMAND_TIMEOUT_MS, RuleEngine, RuleSet, RuleStatus};
 use embassy_time::{Duration, Instant, Ticker};
 use log::{info, warn};
 use serde_json::{Value as JsonValue, json};
@@ -34,7 +35,7 @@ struct RulesSnapshot {
     version: u32,
     total_fired: u32,
     rules: Vec<RuleStatus>,
-    raw_toml: String,
+    raw_tgc: Vec<u8>,
     offline_pending_bytes: u64,
     offline_total_bytes: u64,
     offline_pos_bytes: u64,
@@ -54,7 +55,7 @@ impl Default for RulesSnapshot {
             version: 1,
             total_fired: 0,
             rules: Vec::new(),
-            raw_toml: String::new(),
+            raw_tgc: Vec::new(),
             offline_pending_bytes: 0,
             offline_total_bytes: 0,
             offline_pos_bytes: 0,
@@ -67,8 +68,9 @@ impl Default for RulesSnapshot {
 }
 
 struct PendingUpdate {
-    raw_toml: String,
+    raw_tgc: Vec<u8>,
     ruleset: RuleSet,
+    require_persisted: bool,
     reply: mpsc::SyncSender<Result<UpdateResult, UpdateError>>,
 }
 
@@ -85,10 +87,18 @@ pub struct UpdateResult {
     pub warning: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RulesStateInfo {
+    pub tgc: Vec<u8>,
+    pub rule_count: usize,
+    pub persisted: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum UpdateError {
     InvalidRules(String),
     Busy,
+    StorageUnavailable,
     Storage(String),
     Timeout,
 }
@@ -143,8 +153,15 @@ pub async fn rules_service_task(boot_counter: u32) {
         spool::SpoolStats::default()
     };
 
-    let (mut engine, mut raw_toml, mut source) = load_initial_rules(&sdcard);
-    publish_snapshot(&sdcard, &engine, &raw_toml, source, offline_stats, &offline_last_error);
+    let (mut engine, mut raw_tgc, mut source) = load_initial_rules(&sdcard);
+    publish_snapshot(
+        &sdcard,
+        &engine,
+        &raw_tgc,
+        source,
+        offline_stats,
+        &offline_last_error,
+    );
 
     let receiver = bus::rules_receiver();
     let mut ticker = Ticker::every(Duration::from_millis(50));
@@ -201,7 +218,8 @@ pub async fn rules_service_task(boot_counter: u32) {
                         OFFLINE_SPOOLED.fetch_add(1, Ordering::Relaxed);
                         offline_last_error = None;
                         offline_stats = spool::inspect(dir);
-                        HAS_OFFLINE_EVENTS.store(offline_stats.pending_bytes > 0, Ordering::Release);
+                        HAS_OFFLINE_EVENTS
+                            .store(offline_stats.pending_bytes > 0, Ordering::Release);
                         changed = true;
                     }
                     Ok(false) => {
@@ -296,10 +314,8 @@ pub async fn rules_service_task(boot_counter: u32) {
                         }
                         offline_stats = spool::inspect(dir);
                     }
-                    let old_card = std::mem::replace(
-                        &mut sdcard,
-                        Err("unmounted for power loss".to_string()),
-                    );
+                    let old_card =
+                        std::mem::replace(&mut sdcard, Err("unmounted for power loss".to_string()));
                     if let Ok(card) = old_card {
                         SD_MOUNTED.store(false, Ordering::Release);
                         HAS_OFFLINE_EVENTS.store(false, Ordering::Release);
@@ -314,22 +330,30 @@ pub async fn rules_service_task(boot_counter: u32) {
             }
         }
 
-        // 4. Service `PUT /api/v1/rules` hot-reload requests from the LAN HTTP thread.
+        // 4. Service LAN / MQTT rules hot-reload requests.
         if let Some(update) = take_pending_update() {
             let outcome = apply_update(
                 &mut sdcard,
                 &mut engine,
-                &mut raw_toml,
+                &mut raw_tgc,
                 &mut source,
-                update.raw_toml,
+                update.raw_tgc,
                 update.ruleset,
+                update.require_persisted,
             );
             let _ = update.reply.try_send(outcome);
             changed = true;
         }
 
         if changed {
-            publish_snapshot(&sdcard, &engine, &raw_toml, source, offline_stats, &offline_last_error);
+            publish_snapshot(
+                &sdcard,
+                &engine,
+                &raw_tgc,
+                source,
+                offline_stats,
+                &offline_last_error,
+            );
         }
         ticker.next().await;
     }
@@ -401,24 +425,25 @@ fn take_spool_rpc() -> Option<SpoolRpc> {
     PENDING_SPOOL_RPC.lock().ok()?.take()
 }
 
-fn load_initial_rules(sdcard: &Result<SdCard, String>) -> (RuleEngine, String, &'static str) {
+fn load_initial_rules(sdcard: &Result<SdCard, String>) -> (RuleEngine, Vec<u8>, &'static str) {
     let Ok(card) = sdcard else {
-        return (RuleEngine::empty(), String::new(), "none");
+        return (RuleEngine::empty(), Vec::new(), "none");
     };
     match files::load_rules_file(Path::new(card.path())) {
-        Ok(Some(text)) => match rules::parse_rules(&text) {
+        Ok(Some(bytes)) => match tgc::decode_ruleset(&bytes) {
             Ok(ruleset) => {
                 info!(
-                    "Loaded {} local rule(s) from {}/{}",
+                    "Loaded {} local rule(s) from {}/{} ({} bytes)",
                     ruleset.rules.len(),
                     card.path(),
-                    files::RULES_FILE
+                    files::RULES_FILE,
+                    bytes.len()
                 );
-                (RuleEngine::new(ruleset), text, "sdcard")
+                (RuleEngine::new(ruleset), bytes, "sdcard")
             }
             Err(err) => {
                 warn!("Invalid {}/{}: {err}", card.path(), files::RULES_FILE);
-                (RuleEngine::empty(), String::new(), "sdcard_invalid")
+                (RuleEngine::empty(), Vec::new(), "sdcard_invalid")
             }
         },
         Ok(None) => {
@@ -427,11 +452,15 @@ fn load_initial_rules(sdcard: &Result<SdCard, String>) -> (RuleEngine, String, &
                 card.path(),
                 files::RULES_FILE
             );
-            (RuleEngine::empty(), String::new(), "sdcard_empty")
+            (RuleEngine::empty(), Vec::new(), "sdcard_empty")
         }
         Err(err) => {
-            warn!("Failed reading {}/{}: {err:#}", card.path(), files::RULES_FILE);
-            (RuleEngine::empty(), String::new(), "sdcard_error")
+            warn!(
+                "Failed reading {}/{}: {err:#}",
+                card.path(),
+                files::RULES_FILE
+            );
+            (RuleEngine::empty(), Vec::new(), "sdcard_error")
         }
     }
 }
@@ -439,31 +468,41 @@ fn load_initial_rules(sdcard: &Result<SdCard, String>) -> (RuleEngine, String, &
 fn apply_update(
     sdcard: &mut Result<SdCard, String>,
     engine: &mut RuleEngine,
-    raw_toml: &mut String,
+    raw_tgc: &mut Vec<u8>,
     source: &mut &'static str,
-    new_toml: String,
+    new_tgc: Vec<u8>,
     ruleset: RuleSet,
+    require_persisted: bool,
 ) -> Result<UpdateResult, UpdateError> {
     let count = ruleset.rules.len();
     match sdcard {
         Ok(card) => {
-            if let Err(err) = files::write_rules_verified(Path::new(card.path()), &new_toml) {
-                warn!("Persisting rules.toml failed: {err:#}");
+            if let Err(err) = files::write_rules_verified(Path::new(card.path()), &new_tgc) {
+                warn!("Persisting {} failed: {err:#}", files::RULES_FILE);
                 return Err(UpdateError::Storage(format!("{err:#}")));
             }
             engine.reload(ruleset);
-            *raw_toml = new_toml;
+            *raw_tgc = new_tgc;
             *source = "sdcard";
-            info!("Persisted and reloaded {count} local rule(s) on {}", card.path());
+            info!(
+                "Persisted and reloaded {count} local rule(s) from {}/{} ({} bytes)",
+                card.path(),
+                files::RULES_FILE,
+                raw_tgc.len()
+            );
             Ok(UpdateResult {
                 persisted: true,
                 rule_count: count,
                 warning: None,
             })
         }
+        Err(_) if require_persisted => {
+            warn!("Rules update rejected: SD card not mounted");
+            Err(UpdateError::StorageUnavailable)
+        }
         Err(_) => {
             engine.reload(ruleset);
-            *raw_toml = new_toml;
+            *raw_tgc = new_tgc;
             *source = "memory";
             warn!("SD card not mounted; loaded {count} rule(s) in memory only");
             Ok(UpdateResult {
@@ -482,7 +521,7 @@ fn take_pending_update() -> Option<PendingUpdate> {
 fn publish_snapshot(
     sdcard: &Result<SdCard, String>,
     engine: &RuleEngine,
-    raw_toml: &str,
+    raw_tgc: &[u8],
     source: &'static str,
     offline_stats: spool::SpoolStats,
     offline_last_error: &Option<String>,
@@ -495,7 +534,7 @@ fn publish_snapshot(
         version: engine.version(),
         total_fired: engine.total_fired(),
         rules: engine.statuses(),
-        raw_toml: raw_toml.to_string(),
+        raw_tgc: raw_tgc.to_vec(),
         offline_pending_bytes: offline_stats.pending_bytes,
         offline_total_bytes: offline_stats.total_bytes,
         offline_pos_bytes: offline_stats.pos_bytes,
@@ -515,6 +554,7 @@ fn publish_snapshot(
         snap.total_fired,
         snap.offline_pending_bytes.min(u32::MAX as u64) as u32,
         snap.offline_replayed,
+        snap.offline_dropped,
     );
     if let Ok(mut guard) = SNAPSHOT.lock() {
         *guard = Some(snap);
@@ -537,6 +577,16 @@ pub fn flush_and_unmount_for_power_loss() {
     let _ = rx.recv_timeout(StdDuration::from_millis(800));
 }
 
+/// Current persisted rules state for idempotent remote updates.
+pub fn current_rules_state() -> Option<RulesStateInfo> {
+    let snap = SNAPSHOT.lock().ok()?.clone()?;
+    Some(RulesStateInfo {
+        tgc: snap.raw_tgc,
+        rule_count: snap.rules.len(),
+        persisted: snap.source == "sdcard",
+    })
+}
+
 /// Snapshot JSON served by `GET /api/v1/rules`.
 pub fn rules_status_json() -> JsonValue {
     let snap = SNAPSHOT
@@ -551,10 +601,7 @@ pub fn rules_status_json() -> JsonValue {
             json!({
                 "id": r.id,
                 "enabled": r.enabled,
-                "trigger_device": r.trigger_device,
-                "trigger_endpoint": r.trigger_endpoint,
-                "trigger_property": r.trigger_property,
-                "op": r.op,
+                "expression": r.expression,
                 "action_device": r.action_device,
                 "action_endpoint": r.action_endpoint,
                 "action": r.action_name,
@@ -564,6 +611,9 @@ pub fn rules_status_json() -> JsonValue {
         })
         .collect();
     json!({
+        "format": "tgc-v1",
+        "max_tgc_bytes": MAX_TGC_BYTES,
+        "tgc_size": snap.raw_tgc.len(),
         "sd_mounted": snap.sd_mounted,
         "sd_capacity_bytes": snap.sd_info.map(|i| i.capacity_bytes),
         "sd_sector_size_bytes": snap.sd_info.map(|i| i.sector_size_bytes),
@@ -585,14 +635,15 @@ pub fn rules_status_json() -> JsonValue {
             "last_error": snap.offline_last_error,
         },
         "rules": rules_json,
-        "raw_toml": snap.raw_toml,
+        "rules_tgc_base64": tgc::base64_encode(&snap.raw_tgc),
     })
 }
 
-/// Validate and submit a `PUT /api/v1/rules` payload to the single SD owner task.
-pub fn update_rules_toml(raw_toml: String) -> Result<UpdateResult, UpdateError> {
-    let ruleset =
-        rules::parse_rules(&raw_toml).map_err(|err| UpdateError::InvalidRules(err.to_string()))?;
+fn submit_update(
+    raw_tgc: Vec<u8>,
+    ruleset: RuleSet,
+    require_persisted: bool,
+) -> Result<UpdateResult, UpdateError> {
     let (tx, rx) = mpsc::sync_channel(1);
     {
         let mut guard = PENDING_UPDATE
@@ -602,11 +653,23 @@ pub fn update_rules_toml(raw_toml: String) -> Result<UpdateResult, UpdateError> 
             return Err(UpdateError::Busy);
         }
         *guard = Some(PendingUpdate {
-            raw_toml,
+            raw_tgc,
             ruleset,
+            require_persisted,
             reply: tx,
         });
     }
     rx.recv_timeout(UPDATE_WAIT_TIMEOUT)
         .map_err(|_| UpdateError::Timeout)?
+}
+
+/// Validate a precompiled `.tgc` artifact and submit it to the single SD owner
+/// task. `require_persisted` is true for remote MQTT updates.
+pub fn update_rules_tgc(
+    raw_tgc: Vec<u8>,
+    require_persisted: bool,
+) -> Result<UpdateResult, UpdateError> {
+    let ruleset = tgc::decode_ruleset(&raw_tgc)
+        .map_err(|err| UpdateError::InvalidRules(format!("invalid tgc: {err}")))?;
+    submit_update(raw_tgc, ruleset, require_persisted)
 }

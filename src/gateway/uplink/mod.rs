@@ -12,10 +12,11 @@ use crate::drivers::sys;
 use crate::gateway::command;
 use crate::gateway::management::{self, FIRMWARE_VERSION, GatewayInfo};
 use crate::gateway::model::GatewayEvent;
+use crate::gateway::rules;
 use crate::gateway::{bus, power, storage};
 use crate::gateway::uplink::client::{IncomingMessage, MqttClient, PlainTcp, Transport};
 use crate::gateway::uplink::mqtt::{ConnectConfig, MqttError, Will};
-use crate::gateway::uplink::translate::{CommandDecision, EventIdentity};
+use crate::gateway::uplink::translate::{CommandDecision, EventIdentity, RulesDecision};
 use log::{debug, info, warn};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -248,6 +249,8 @@ fn run_session(
     let events_topic = topic(&identity.gateway_id, "events");
     let commands_topic = topic(&identity.gateway_id, "commands");
     let results_topic = topic(&identity.gateway_id, "command_results");
+    let rules_topic = topic(&identity.gateway_id, "rules");
+    let rules_result_topic = topic(&identity.gateway_id, "rules_result");
 
     let offline = translate::status_json(
         identity,
@@ -285,12 +288,13 @@ fn run_session(
     );
     publish_json(&mut client, &status_topic, &online, true)?;
     client.subscribe(&commands_topic, 1)?;
+    client.subscribe(&rules_topic, 1)?;
     MQTT_CONNECTED.store(true, Ordering::Release);
     bus::set_mqtt_ready(true);
     management::update(|state| state.set_mqtt_connected(true));
     info!(
-        "MQTT connected: gateway={} connection={} subscribed={}",
-        identity.gateway_id, connection_id, commands_topic
+        "MQTT connected: gateway={} connection={} subscribed={},{}",
+        identity.gateway_id, connection_id, commands_topic, rules_topic
     );
     publish_live_snapshot(&mut client, identity, &events_topic)?;
 
@@ -327,6 +331,8 @@ fn run_session(
                     identity,
                     &commands_topic,
                     &results_topic,
+                    &rules_topic,
+                    &rules_result_topic,
                     message,
                 )?,
                 None => break,
@@ -357,6 +363,8 @@ fn run_session(
                 identity,
                 &commands_topic,
                 &results_topic,
+                &rules_topic,
+                &rules_result_topic,
                 message,
             )?;
         }
@@ -412,17 +420,32 @@ fn publish_pending_results<T: Transport>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_incoming<T: Transport>(
     client: &mut MqttClient<T>,
     identity: &EventIdentity,
     commands_topic: &str,
     results_topic: &str,
+    rules_topic: &str,
+    rules_result_topic: &str,
     message: IncomingMessage,
 ) -> Result<(), MqttError> {
-    if message.topic != commands_topic {
-        debug!("MQTT ignored message on {}", message.topic);
-        return Ok(());
+    if message.topic == commands_topic {
+        return handle_command_message(client, identity, results_topic, message);
     }
+    if message.topic == rules_topic {
+        return handle_rules_message(client, identity, rules_result_topic, message);
+    }
+    debug!("MQTT ignored message on {}", message.topic);
+    Ok(())
+}
+
+fn handle_command_message<T: Transport>(
+    client: &mut MqttClient<T>,
+    identity: &EventIdentity,
+    results_topic: &str,
+    message: IncomingMessage,
+) -> Result<(), MqttError> {
     let now_ms = sys::unix_millis();
     match translate::parse_gateway_command(&message.payload, &identity.gateway_id, now_ms) {
         Ok(CommandDecision::Submit(command)) => {
@@ -482,6 +505,159 @@ fn handle_incoming<T: Transport>(
             warn!("MQTT command {command_id} rejected: {code}");
         }
         Err(reason) => warn!("MQTT command ignored: {reason}"),
+    }
+    Ok(())
+}
+
+fn publish_rules_rejected<T: Transport>(
+    client: &mut MqttClient<T>,
+    identity: &EventIdentity,
+    rules_result_topic: &str,
+    ruleset_id: &str,
+    revision: u64,
+    code: &str,
+    message: &str,
+) -> Result<(), MqttError> {
+    let value = translate::rules_result_json(
+        &identity.gateway_id,
+        ruleset_id,
+        revision,
+        "rejected",
+        false,
+        0,
+        Some((code, message)),
+    );
+    publish_json(client, rules_result_topic, &value, false)
+}
+
+fn handle_rules_message<T: Transport>(
+    client: &mut MqttClient<T>,
+    identity: &EventIdentity,
+    rules_result_topic: &str,
+    message: IncomingMessage,
+) -> Result<(), MqttError> {
+    let decision = match translate::parse_rules_update(&message.payload, &identity.gateway_id) {
+        Ok(decision) => decision,
+        Err(reason) => {
+            warn!("MQTT rules update ignored: {reason}");
+            return Ok(());
+        }
+    };
+    match decision {
+        RulesDecision::Reject {
+            ruleset_id,
+            revision,
+            code,
+            message,
+        } => {
+            publish_rules_rejected(
+                client,
+                identity,
+                rules_result_topic,
+                &ruleset_id,
+                revision,
+                code,
+                message,
+            )?;
+            warn!("MQTT rules {ruleset_id} rev {revision} rejected: {code}");
+        }
+        RulesDecision::Apply {
+            ruleset_id,
+            revision,
+            tgc,
+        } => {
+            if let Err(error) = rules::tgc::decode_ruleset(&tgc) {
+                let detail = error.to_string();
+                publish_rules_rejected(
+                    client,
+                    identity,
+                    rules_result_topic,
+                    &ruleset_id,
+                    revision,
+                    "INVALID_RULES",
+                    &detail,
+                )?;
+                warn!("MQTT rules {ruleset_id} rev {revision} rejected: INVALID_RULES");
+                return Ok(());
+            }
+            if let Some(state) = storage::current_rules_state()
+                && state.persisted
+                && state.tgc == tgc
+            {
+                let value = translate::rules_result_json(
+                    &identity.gateway_id,
+                    &ruleset_id,
+                    revision,
+                    "applied",
+                    true,
+                    state.rule_count,
+                    None,
+                );
+                publish_json(client, rules_result_topic, &value, false)?;
+                info!("MQTT rules {ruleset_id} rev {revision} already applied");
+                return Ok(());
+            }
+            match storage::update_rules_tgc(tgc, true) {
+                Ok(result) if result.persisted => {
+                    let value = translate::rules_result_json(
+                        &identity.gateway_id,
+                        &ruleset_id,
+                        revision,
+                        "applied",
+                        true,
+                        result.rule_count,
+                        None,
+                    );
+                    publish_json(client, rules_result_topic, &value, false)?;
+                    info!(
+                        "MQTT rules {ruleset_id} rev {revision} applied ({} rules)",
+                        result.rule_count
+                    );
+                }
+                Ok(result) => {
+                    let value = translate::rules_result_json(
+                        &identity.gateway_id,
+                        &ruleset_id,
+                        revision,
+                        "rejected",
+                        false,
+                        result.rule_count,
+                        Some(("STORAGE_ERROR", "rules were not persisted")),
+                    );
+                    publish_json(client, rules_result_topic, &value, false)?;
+                    warn!("MQTT rules {ruleset_id} rev {revision} rejected: not persisted");
+                }
+                Err(error) => {
+                    let (code, text) = match &error {
+                        storage::UpdateError::InvalidRules(detail) => {
+                            ("INVALID_RULES", detail.as_str())
+                        }
+                        storage::UpdateError::Busy => {
+                            ("BUSY", "another rules update is in progress")
+                        }
+                        storage::UpdateError::StorageUnavailable => {
+                            ("STORAGE_UNAVAILABLE", "SD card is not mounted")
+                        }
+                        storage::UpdateError::Storage(_) => {
+                            ("STORAGE_ERROR", "failed to persist rules on SD card")
+                        }
+                        storage::UpdateError::Timeout => {
+                            ("UNAVAILABLE", "rules service timed out")
+                        }
+                    };
+                    publish_rules_rejected(
+                        client,
+                        identity,
+                        rules_result_topic,
+                        &ruleset_id,
+                        revision,
+                        code,
+                        text,
+                    )?;
+                    warn!("MQTT rules {ruleset_id} rev {revision} rejected: {code}");
+                }
+            }
+        }
     }
     Ok(())
 }

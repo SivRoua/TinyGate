@@ -1025,6 +1025,99 @@
         }
       ]
     },
+    "GatewayRulesUpdate": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "gateway_id": {
+          "$ref": "#/$defs/GatewayId"
+        },
+        "ruleset_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "tgc-v1"
+          ]
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 6144,
+          "contentEncoding": "base64"
+        }
+      },
+      "required": [
+        "schema_version",
+        "gateway_id",
+        "ruleset_id",
+        "revision",
+        "format",
+        "content"
+      ]
+    },
+    "RulesResult": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "gateway_id": {
+          "$ref": "#/$defs/GatewayId"
+        },
+        "ruleset_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "applied",
+            "rejected"
+          ]
+        },
+        "persisted": {
+          "type": "boolean"
+        },
+        "rule_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "error": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Error"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "gateway_id",
+        "ruleset_id",
+        "revision",
+        "status",
+        "persisted",
+        "rule_count",
+        "error"
+      ]
+    },
     "RealtimeNotification": {
       "oneOf": [
         {
@@ -1217,6 +1310,12 @@
     },
     {
       "$ref": "#/$defs/CommandResult"
+    },
+    {
+      "$ref": "#/$defs/GatewayRulesUpdate"
+    },
+    {
+      "$ref": "#/$defs/RulesResult"
     },
     {
       "$ref": "#/$defs/RealtimeNotification"

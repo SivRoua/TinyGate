@@ -1,8 +1,7 @@
 //! Deterministic, I/O-free TCA rule engine with edge-triggering, hysteresis,
 //! cooldown, and target-state deduplication.
-use super::model::{
-    CompareOp, FiredAction, MAX_TRACKED_PROPS, Rule, RuleSet, RuleStatus, Threshold,
-};
+use super::model::{FiredAction, MAX_TRACKED_PROPS, Rule, RuleSet, RuleStatus};
+use super::vm::Program;
 use crate::gateway::command::Action;
 use crate::gateway::model::{BRIGHTNESS, DeviceId, GatewayEvent, POWER, Value};
 
@@ -85,10 +84,7 @@ impl RuleEngine {
             .map(|(rule, state)| RuleStatus {
                 id: rule.id.clone(),
                 enabled: rule.enabled,
-                trigger_device: rule.trigger_device.to_string(),
-                trigger_endpoint: rule.trigger_endpoint,
-                trigger_property: rule.trigger_property,
-                op: rule.op.as_str(),
+                expression: rule.expression.clone(),
                 action_device: rule.action_device.to_string(),
                 action_endpoint: rule.action_endpoint,
                 action_name: action_name(rule.action),
@@ -115,10 +111,24 @@ impl RuleEngine {
             } => {
                 self.set_online(device, true);
                 self.remember(device, endpoint, property.name(), value);
-                return self.evaluate_for_trigger(device, endpoint, property.name(), value, now_ms);
+                return self.evaluate_for_trigger(device, endpoint, property.name(), now_ms);
             }
             GatewayEvent::RadioZigbee { .. } => return Vec::new(),
         }
+    }
+
+    fn evaluate_program(&self, program: &Program) -> bool {
+        program.eval(|needed| {
+            self.props
+                .iter()
+                .rev()
+                .find(|entry| {
+                    needed.device.matches(entry.device)
+                        && entry.endpoint == needed.endpoint
+                        && entry.property == needed.property
+                })
+                .map(|entry| entry.value)
+        })
     }
 
     fn evaluate_for_trigger(
@@ -126,20 +136,21 @@ impl RuleEngine {
         device: DeviceId,
         endpoint: u8,
         property: &'static str,
-        value: Value,
         now_ms: u64,
     ) -> Vec<FiredAction> {
         let mut actions = Vec::new();
         for index in 0..self.rules.len() {
             let rule = &self.rules[index];
             if !rule.enabled
-                || !rule.trigger_device.matches(device)
-                || rule.trigger_endpoint != endpoint
-                || rule.trigger_property != property
+                || !rule
+                    .trigger
+                    .props
+                    .iter()
+                    .any(|needed| needed.matches_event(device, endpoint, property))
             {
                 continue;
             }
-            if let Some(fired) = self.try_fire_rule(index, value, now_ms) {
+            if let Some(fired) = self.try_fire_rule(index, now_ms) {
                 actions.push(fired);
             }
         }
@@ -149,43 +160,20 @@ impl RuleEngine {
     fn evaluate_for_target(&mut self, target: DeviceId, now_ms: u64) -> Vec<FiredAction> {
         let mut actions = Vec::new();
         for index in 0..self.rules.len() {
-            let (enabled, action_device, trig_dev, trig_ep, trig_prop) = {
-                let r = &self.rules[index];
-                (
-                    r.enabled,
-                    r.action_device,
-                    r.trigger_device,
-                    r.trigger_endpoint,
-                    r.trigger_property,
-                )
-            };
-            if !enabled || action_device != target {
+            let rule = &self.rules[index];
+            if !rule.enabled || rule.action_device != target {
                 continue;
             }
-            let matching_value = self
-                .props
-                .iter()
-                .rev()
-                .find(|entry| {
-                    trig_dev.matches(entry.device)
-                        && entry.endpoint == trig_ep
-                        && entry.property == trig_prop
-                })
-                .map(|entry| entry.value);
-            if let Some(value) = matching_value
-                && let Some(fired) = self.try_fire_rule(index, value, now_ms)
-            {
+            if let Some(fired) = self.try_fire_rule(index, now_ms) {
                 actions.push(fired);
             }
         }
         actions
     }
 
-    fn try_fire_rule(&mut self, index: usize, value: Value, now_ms: u64) -> Option<FiredAction> {
-        let rule = &self.rules[index];
-        let triggered = evaluate(value, rule.op, rule.threshold);
-        let rearm = evaluate_rearm(value, rule.op, rule.threshold, rule.hysteresis);
-
+    fn try_fire_rule(&mut self, index: usize, now_ms: u64) -> Option<FiredAction> {
+        let triggered = self.evaluate_program(&self.rules[index].trigger);
+        let rearm = self.evaluate_program(&self.rules[index].rearm);
         if rearm {
             self.states[index].armed = true;
         }
@@ -193,12 +181,17 @@ impl RuleEngine {
             return None;
         }
 
+        let action_device = self.rules[index].action_device;
+        let action_endpoint = self.rules[index].action_endpoint;
+        let action = self.rules[index].action;
+        let cooldown_s = self.rules[index].cooldown_s;
+
         // Keep rule armed until target device is actually online (avoids boot-race DEVICE_OFFLINE).
-        if !self.is_online(rule.action_device) {
+        if !self.is_online(action_device) {
             return None;
         }
 
-        let cooldown_ms = u64::from(rule.cooldown_s).saturating_mul(1_000);
+        let cooldown_ms = u64::from(cooldown_s).saturating_mul(1_000);
         if self.states[index]
             .last_fired_ms
             .is_some_and(|last| now_ms.saturating_sub(last) < cooldown_ms)
@@ -206,7 +199,7 @@ impl RuleEngine {
             return None;
         }
 
-        if self.target_already_matches(rule.action_device, rule.action_endpoint, rule.action) {
+        if self.target_already_matches(action_device, action_endpoint, action) {
             self.states[index].armed = false;
             return None;
         }
@@ -217,9 +210,9 @@ impl RuleEngine {
         self.total_fired = self.total_fired.saturating_add(1);
         Some(FiredAction {
             rule_id: self.rules[index].id.clone(),
-            device: self.rules[index].action_device,
-            endpoint: self.rules[index].action_endpoint,
-            action: self.rules[index].action,
+            device: action_device,
+            endpoint: action_endpoint,
+            action,
         })
     }
 
@@ -241,10 +234,12 @@ impl RuleEngine {
     }
 
     fn remember(&mut self, device: DeviceId, endpoint: u8, property: &'static str, value: Value) {
-        if let Some(entry) = self.props.iter_mut().find(|entry| {
+        if let Some(index) = self.props.iter().position(|entry| {
             entry.device == device && entry.endpoint == endpoint && entry.property == property
         }) {
-            entry.value = value;
+            let mut updated = self.props.remove(index);
+            updated.value = value;
+            self.props.push(updated);
             return;
         }
         if self.props.len() >= MAX_TRACKED_PROPS {
@@ -263,7 +258,7 @@ impl RuleEngine {
             Action::SetBrightness(_) => BRIGHTNESS.name(),
             Action::SetPower(_) => POWER.name(),
         };
-        let Some(entry) = self.props.iter().find(|entry| {
+        let Some(entry) = self.props.iter().rev().find(|entry| {
             entry.device == device && entry.endpoint == endpoint && entry.property == prop_name
         }) else {
             return false;
@@ -275,40 +270,6 @@ impl RuleEngine {
             (Action::SetPower(target), Value::Bool(current)) => current == target,
             _ => false,
         }
-    }
-}
-
-fn evaluate(value: Value, op: CompareOp, threshold: Threshold) -> bool {
-    match (value, threshold) {
-        (Value::Number(v), Threshold::Number(t)) => match op {
-            CompareOp::Lt => v < t,
-            CompareOp::Le => v <= t,
-            CompareOp::Gt => v > t,
-            CompareOp::Ge => v >= t,
-            CompareOp::Eq => (v - t).abs() < 1e-4,
-            CompareOp::Ne => (v - t).abs() >= 1e-4,
-        },
-        (Value::Bool(v), Threshold::Bool(t)) => match op {
-            CompareOp::Eq => v == t,
-            CompareOp::Ne => v != t,
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn evaluate_rearm(value: Value, op: CompareOp, threshold: Threshold, hysteresis: f32) -> bool {
-    match (value, threshold) {
-        (Value::Number(v), Threshold::Number(t)) => match op {
-            CompareOp::Lt => v >= t + hysteresis,
-            CompareOp::Le => v > t + hysteresis,
-            CompareOp::Gt => v <= t - hysteresis,
-            CompareOp::Ge => v < t - hysteresis,
-            CompareOp::Eq => (v - t).abs() >= hysteresis.max(1e-4),
-            CompareOp::Ne => (v - t).abs() < 1e-4,
-        },
-        (Value::Bool(v), Threshold::Bool(t)) => !evaluate(Value::Bool(v), op, Threshold::Bool(t)),
-        _ => false,
     }
 }
 

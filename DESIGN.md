@@ -191,6 +191,25 @@
   - Hardware Verified（ESP32-C6 Board3 + C6 Zigbee 节点 + S3 BLE 控制器 + Debian 暂存云）：TF 卡 4 GB 挂载、冷启动加载 2 条规则、光照自动调光、断网 6 条事件冷重启补传并压缩归零、LAN 与 Cloud 双向 Zigbee `set_power`（`0x0006`）回读确认、BLE `set_brightness` 控制、Board3 绿灯与 SoC 温度上板均实机通过。
   - 补充实机验证与优化：Board3 SW1 物理按键三态及外电 5V 拔电显示紧急告警并关机已实机通过；为降低翻页体感延迟，将双击判定窗口从 400 ms 收紧至 250 ms、按键轮询 20 ms、OLED 刷新周期 50 ms（差分跳过空闲写屏）。待完成项：切回正式云端 `39.107.159.76:8883` TLS 终验。（注：实物蜂鸣器位于 ESP32-S3 `GPIO21`，C6 节点已恢复为纯传感器固件。）
 
+### 2026-12-28 用户友好型 OLED UI 重做
+
+- **屏幕状态**：`HOME`（仅大号日期 + 时间：`HH:MM` 4×、`YYYY-MM-DD` 2×，UTC+8，未对时显示 `--:--`/`----------`）+ 三个信息页 `OVERVIEW` / `NETWORK` / `STORAGE`；短按 SW1 按 `HOME → 1 → 2 → 3 → HOME` 循环。
+- **配网页**：全屏二维码收到短按时横向切换到配网码文本页（`PAIRING CODE` + 21 列换行的 `tg://prov?...` 原文，保留大小写）；再次短按退出到 `OVERVIEW`；长按仍开关二维码覆盖层；掉电告警页仍最高优先级。
+- **自动回 HOME 与提示**：信息页 30 秒无按键事件（`bus::activity_seq` 记录每次 SW1 事件）自动回 HOME；不再在屏幕上显示按键操作手册；双击 ZB 配网的 4 秒顶部提示保留。
+- **动画**：所有页面切换均使用从右到左的横向缓动滑动（260 ms，ease-in-out）；HOME ↔ 信息页时，大号时间缓动到 topbar 右侧并缩小（返回时反向放大回居中），topbar 四个状态图标从屏幕顶部缓动落下（返回时向上收起）；仅刷新帧缓冲差异页。
+- **渲染实现**：新增 `src/ui/render.rs` 纯像素帧缓冲 + 5×7 字体（含小写）+ 4 个 9/11×7 状态图标（在线/离线斜线区分）+ 行/像素合成；`src/ui/mod.rs` 只负责状态机、动画时钟和 page diff 刷屏；不自绘中文，不依赖 C 字体。OLED I²C 提升到 400 kHz（`tg_display_init_with_config`）。
+- **验证**：Host Tested `tests/zigbee-host` 70/70 通过（HOME 布局/大号像素统计、日期时间换算、HOME↔页时间/图标/滑动过渡端点、页间滑动 topbar 固定、配网码/二维码/告警/横幅帧）；`cargo build --target riscv32imac-esp-espidf` 通过；实机烧录 COM6 启动日志 `SSD1306 init: SDA=4 SCL=5 clock=400000`、地址 0x3C ACK、显示初始化成功，MQTT/Wi-Fi/SD 正常。动画目视与按键三态手感待人工确认。
+
+### 2026-12-28 规则脚本 `tgscript-v1` 编译为 `.tgc`、条件表达式 VM 与 MQTT 远程下发
+
+- **背景**：M4 本地规则原为 `rules.toml` 子集，仅支持单属性阈值比较，且只有局域网 `PUT /api/v1/rules` 入口，无法从云端下发组合条件规则。
+- **编译分工**：`.tgs` 源码只存在于服务端；`TinyGate-Server/backend/rules`（Go）实现词法/语法/类型检查、trigger/rearm 字节码编译和 `.tgc` 容器编码，同时提供 `cmd/rulec` CLI 与 HTTP 下发接口。网关不再包含脚本解析器，只校验并执行 `.tgc`。
+- **DSL**：`tgscript-v1` 每行一个子句的声明式脚本；`when` 支持 `and` / `or` / `not` / 括号、数值与布尔比较、`*` 通配设备；`then` 仍只允许白名单动作 `set_power` / `set_brightness`；`hysteresis` 仅用于单个数值比较，`cooldown` 默认 30s。语法、`.tgc` 格式与限制见 `docs/rules-script.md`。
+- **VM**：`gateway/rules/vm.rs` 作为 `rules` 子模块，无状态栈式字节码 VM（`LoadConst`/`LoadProp`/`Compare`/`Not`/`And`/`Or`），无跳转/循环/变量/动态分配；单表达式 ≤64 指令、栈深 ≤8；缺失属性/类型错误/非有限值按三值逻辑判 false。`engine.rs` 复用属性缓存、在线门控、冷却与目标去重，按依赖属性事件评估。
+- **存储与接口**：SD 卡仍复用 `rules.tmp → sync → 回读校验 → rules.bak` 原子替换，文件为 `/sdcard/rules.tgc`；网关启动只加载 `.tgc` 并校验魔数/版本/CRC/边界。`GET /api/v1/rules` 返回 `format: "tgc-v1"`、`rules_tgc_base64`、`tgc_size` 与规则状态；`PUT /api/v1/rules` 只接收 `.tgc` 二进制。
+- **远程下发**：MQTT 主题 `tinygate/v1/gateways/{id}/rules` 只接收 `format: "tgc-v1"`（base64 `.tgc`，远程解码后 ≤4 KiB）与 `rules_result` 回执；服务端 API `POST /api/v1/gateways/{id}/rules` 负责编译并发布；全量替换、相同 `.tgc` 字节幂等跳过写卡、要求 SD 卡落盘成功才回 `applied`，失败保留旧规则并回 `rejected` 错误码。
+- **验证**：Go `go test ./...` 通过（DSL 解析/类型错误/编译/`.tgc` 编解码/损坏拒绝，且 Go 编码结果与 Rust fixture 字节一致）；网关 Host Tested `tests/zigbee-host` 66/66 通过（跨语言 fixture 解码、VM 三值逻辑、组合条件引擎、文件轮换写入、`tgc-v1` 消息校验与回执）；`cargo check --target riscv32imac-esp-espidf` 通过。待上板验证：TF 卡 `rules.tgc` 冷启动加载、云端 `/rules` 下发 → 落盘 → 热加载 → 触发动作、断网/重启后保持、错误产物回执。
+
 ### 2026-12-27 ESP32-S3 蜂鸣器（GPIO21）BLE EP2 联动支持
 
 - **契约设计**：在既有 S3 BLE 控制器服务 `6f1a1001-...` 下新增可选特征 `6f1a1003-...`（Read / Write / WriteNoRsp / Indicate，1 字节 `0=OFF / 1=ON`），映射为同一 BLE 设备的 **端点 2 `power` 属性与 `set_power` 动作**；旧版仅含亮度特征的 S3 节点向下兼容（EP2 缺失时回 `UnsupportedAction`）。

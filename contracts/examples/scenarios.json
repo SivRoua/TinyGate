@@ -469,5 +469,51 @@
       ]
     },
     "expected": "随后请求HTTP快照"
+  },
+  {
+    "name": "gateway_rules_update",
+    "schema": "../schemas/messages.schema.json#/$defs/GatewayRulesUpdate",
+    "payload": {
+      "schema_version": 1,
+      "gateway_id": "gw_01",
+      "ruleset_id": "rules-20261228-01",
+      "revision": 3,
+      "format": "tgc-v1",
+      "content": "VEdDMQEBAAAAAg9kYXJrX2F1dG9fbGlnaHQBKABpbGx1bWluYW5jZSh6Yl9jOGRhMjlmZmZlMGI1YTY0OjEpIDwgNTAwCgAAAAICPNx1cj7mAVADAQEBAAD6QwFkWgv+/ynayAECAgABAAMCAwEBAQAAEUQBZFoL/v8p2sgBAgIAAQADBQ9icmlnaHRfYXV0b19vZmYBKQBpbGx1bWluYW5jZSh6Yl9jOGRhMjlmZmZlMGI1YTY0OjEpID4gMTIwMAoAAAACAjzcdXI+5gEAAwEBAQAAlkQBZFoL/v8p2sgBAgIAAQADBAMBAQEAgIlEAWRaC/7/KdrIAQICAAEAAwP5rlpp"
+    },
+    "expected": "网关校验tgc-v1编译产物、原子写入TF卡并热加载后回applied"
+  },
+  {
+    "name": "rules_result_applied",
+    "schema": "../schemas/messages.schema.json#/$defs/RulesResult",
+    "payload": {
+      "schema_version": 1,
+      "gateway_id": "gw_01",
+      "ruleset_id": "rules-20261228-01",
+      "revision": 3,
+      "status": "applied",
+      "persisted": true,
+      "rule_count": 1,
+      "error": null
+    },
+    "expected": "云端确认规则已持久化生效"
+  },
+  {
+    "name": "rules_result_rejected",
+    "schema": "../schemas/messages.schema.json#/$defs/RulesResult",
+    "payload": {
+      "schema_version": 1,
+      "gateway_id": "gw_01",
+      "ruleset_id": "rules-20261228-01",
+      "revision": 4,
+      "status": "rejected",
+      "persisted": false,
+      "rule_count": 0,
+      "error": {
+        "code": "INVALID_RULES",
+        "message": "line 2: rule `dark_on` missing `then` clause"
+      }
+    },
+    "expected": "旧规则继续生效，云端展示脚本错误"
   }
 ]

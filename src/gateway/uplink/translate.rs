@@ -6,6 +6,7 @@
 use crate::gateway::command::{Action, Command, Failure, Outcome, ResultEvent};
 use crate::gateway::model::DeviceId;
 use crate::gateway::model::{GatewayEvent, Value};
+use crate::gateway::rules::tgc::{MAX_REMOTE_TGC_BYTES, base64_decode};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
@@ -26,7 +27,10 @@ impl EventIdentity {
 fn value_json(value: Value) -> Option<Json> {
     match value {
         Value::Bool(on) => Some(Json::Bool(on)),
-        Value::Number(number) => serde_json::Number::from_f64((f64::from(number) * 100.0).round() / 100.0).map(Json::Number),
+        Value::Number(number) => {
+            serde_json::Number::from_f64((f64::from(number) * 100.0).round() / 100.0)
+                .map(Json::Number)
+        }
         Value::Text(text) => Some(Json::String(text.to_string())),
     }
 }
@@ -308,4 +312,101 @@ pub fn parse_gateway_command(
         action,
         expires_at_ms: Some(raw.expires_at_ms),
     }))
+}
+
+#[derive(Deserialize)]
+struct RawRulesUpdate {
+    schema_version: u32,
+    gateway_id: String,
+    ruleset_id: String,
+    #[allow(dead_code)]
+    revision: u64,
+    format: String,
+    content: String,
+}
+
+/// Outcome of validating an inbound `GatewayRulesUpdate` message.
+pub enum RulesDecision {
+    Apply {
+        ruleset_id: String,
+        revision: u64,
+        tgc: Vec<u8>,
+    },
+    Reject {
+        ruleset_id: String,
+        revision: u64,
+        code: &'static str,
+        message: &'static str,
+    },
+}
+
+/// Validate the `/rules` envelope. A malformed envelope without a usable
+/// `ruleset_id` returns `Err` (ignored); envelope-level validation failures
+/// return `Reject` so the cloud receives a `rejected` result.
+pub fn parse_rules_update(payload: &[u8], gateway_id: &str) -> Result<RulesDecision, &'static str> {
+    let raw: RawRulesUpdate =
+        serde_json::from_slice(payload).map_err(|_| "invalid rules update JSON")?;
+    if raw.schema_version != 1 {
+        return Err("unsupported rules update schema_version");
+    }
+    if raw.ruleset_id.is_empty() || raw.ruleset_id.len() > 128 {
+        return Err("invalid ruleset_id");
+    }
+    let reject = |code, message| RulesDecision::Reject {
+        ruleset_id: raw.ruleset_id.clone(),
+        revision: raw.revision,
+        code,
+        message,
+    };
+    if raw.gateway_id != gateway_id {
+        return Ok(reject("INVALID_ARGUMENT", "gateway_id mismatch"));
+    }
+    if raw.content.is_empty() {
+        return Ok(reject("INVALID_ARGUMENT", "rules content is empty"));
+    }
+    if raw.format != "tgc-v1" {
+        return Ok(reject("INVALID_ARGUMENT", "unsupported rules format"));
+    }
+    let max_encoded = MAX_REMOTE_TGC_BYTES.div_ceil(3) * 4;
+    if raw.content.len() > max_encoded {
+        return Ok(reject(
+            "PAYLOAD_TOO_LARGE",
+            "compiled rules exceed remote size limit",
+        ));
+    }
+    let bytes = match base64_decode(&raw.content, MAX_REMOTE_TGC_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(reject("INVALID_ARGUMENT", "invalid base64 tgc content")),
+    };
+    Ok(RulesDecision::Apply {
+        ruleset_id: raw.ruleset_id,
+        revision: raw.revision,
+        tgc: bytes,
+    })
+}
+
+/// Build the `/rules_result` acknowledgement.
+#[allow(clippy::too_many_arguments)]
+pub fn rules_result_json(
+    gateway_id: &str,
+    ruleset_id: &str,
+    revision: u64,
+    status: &str,
+    persisted: bool,
+    rule_count: usize,
+    error: Option<(&str, &str)>,
+) -> Json {
+    json!({
+        "schema_version": 1,
+        "gateway_id": gateway_id,
+        "ruleset_id": ruleset_id,
+        "revision": revision,
+        "status": status,
+        "persisted": persisted,
+        "rule_count": rule_count,
+        "error": match error {
+            Some((code, message)) => json!({ "code": code, "message": message }),
+            None => Json::Null,
+        },
+    })
 }

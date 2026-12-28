@@ -242,22 +242,20 @@ fn handle_command(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
 }
 
 fn handle_put_rules(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
-    let raw_toml = match std::str::from_utf8(body) {
-        Ok(text) => text.to_string(),
-        Err(_) => {
-            return write_json(
-                stream,
-                400,
-                &json!({"error": {"code": "INVALID_ARGUMENT", "message": "rules body must be valid UTF-8 TOML"}}),
-            );
-        }
-    };
-    match storage::update_rules_toml(raw_toml) {
+    if !body.starts_with(crate::gateway::rules::tgc::MAGIC) {
+        return write_json(
+            stream,
+            400,
+            &json!({"error": {"code": "INVALID_ARGUMENT", "message": "rules body must be a tgc-v1 binary artifact"}}),
+        );
+    }
+    match storage::update_rules_tgc(body.to_vec(), false) {
         Ok(result) => write_json(
             stream,
             200,
             &json!({
                 "status": "ok",
+                "format": "tgc-v1",
                 "persisted": result.persisted,
                 "rule_count": result.rule_count,
                 "warning": result.warning,
@@ -272,6 +270,11 @@ fn handle_put_rules(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> 
             stream,
             409,
             &json!({"error": {"code": "BUSY", "message": "another rules update is in progress"}}),
+        ),
+        Err(storage::UpdateError::StorageUnavailable) => write_json(
+            stream,
+            503,
+            &json!({"error": {"code": "STORAGE_UNAVAILABLE", "message": "SD card is not mounted"}}),
         ),
         Err(storage::UpdateError::Storage(message)) => write_json(
             stream,

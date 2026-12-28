@@ -41,6 +41,8 @@ pub mod uplink_mqtt;
 pub use uplink_mqtt as mqtt;
 #[path = "../../../src/gateway/uplink/translate.rs"]
 pub mod uplink_translate;
+#[path = "../../../src/ui/render.rs"]
+pub mod ui_render;
 pub mod uplink {
     pub use crate::uplink_client as client;
     pub use crate::uplink_mqtt as mqtt;
@@ -1491,9 +1493,114 @@ mod ble_command_tests {
 }
 
 #[cfg(test)]
+mod rule_test_helpers {
+    use crate::command::Action;
+    use crate::model::{DeviceId, ILLUMINANCE};
+    use crate::rules::vm::{ConstValue, Instr, Program, PropRef};
+    use crate::rules::{CompareOp, Rule, RuleSet, TriggerDevice};
+
+    pub fn exact(device: &str, endpoint: u8, property: &'static str) -> PropRef {
+        PropRef {
+            device: TriggerDevice::Exact(device.parse::<DeviceId>().unwrap()),
+            endpoint,
+            property,
+        }
+    }
+
+    pub fn any(endpoint: u8, property: &'static str) -> PropRef {
+        PropRef {
+            device: TriggerDevice::Any,
+            endpoint,
+            property,
+        }
+    }
+
+    pub fn compare_program(prop: PropRef, op: CompareOp, threshold: f32) -> Program {
+        Program {
+            code: vec![
+                Instr::LoadProp(0),
+                Instr::LoadConst(0),
+                Instr::Compare(op),
+            ],
+            consts: vec![ConstValue::Number(threshold)],
+            props: vec![prop],
+        }
+    }
+
+    pub fn not_program(mut program: Program) -> Program {
+        program.code.push(Instr::Not);
+        program
+    }
+
+    pub fn dark_on_rule() -> Rule {
+        let prop = exact("zb_c8da29fffe0b5a64", 1, ILLUMINANCE.name());
+        Rule {
+            id: "dark_on".to_string(),
+            enabled: true,
+            expression: "illuminance(zb_c8da29fffe0b5a64:1) < 500".to_string(),
+            trigger: compare_program(prop, CompareOp::Lt, 500.0),
+            rearm: compare_program(prop, CompareOp::Ge, 580.0),
+            cooldown_s: 10,
+            action_device: "ble_3cdc75723ee6".parse().unwrap(),
+            action_endpoint: 1,
+            action: Action::SetBrightness(80),
+        }
+    }
+
+    pub fn composite_climate_rule() -> Rule {
+        use crate::model::{HUMIDITY, POWER, TEMPERATURE};
+        let temp = exact("zb_c8da29fffe0b5a64", 1, TEMPERATURE.name());
+        let humidity = exact("zb_c8da29fffe0b5a64", 1, HUMIDITY.name());
+        let power = exact("ble_3cdc75723ee6", 2, POWER.name());
+        let trigger = Program {
+            code: vec![
+                Instr::LoadProp(0),
+                Instr::LoadConst(0),
+                Instr::Compare(CompareOp::Ge),
+                Instr::LoadProp(1),
+                Instr::LoadConst(1),
+                Instr::Compare(CompareOp::Lt),
+                Instr::And,
+                Instr::LoadProp(2),
+                Instr::LoadConst(2),
+                Instr::Compare(CompareOp::Eq),
+                Instr::Or,
+            ],
+            consts: vec![
+                ConstValue::Number(28.0),
+                ConstValue::Number(80.0),
+                ConstValue::Bool(true),
+            ],
+            props: vec![temp, humidity, power],
+        };
+        let rearm = not_program(trigger.clone());
+        Rule {
+            id: "composite".to_string(),
+            enabled: true,
+            expression: "(temperature >= 28 and humidity < 80) or power == true".to_string(),
+            trigger,
+            rearm,
+            cooldown_s: 0,
+            action_device: "ble_3cdc75723ee6".parse().unwrap(),
+            action_endpoint: 1,
+            action: Action::SetBrightness(80),
+        }
+    }
+
+    pub fn sample_ruleset() -> RuleSet {
+        RuleSet {
+            version: 1,
+            rules: vec![dark_on_rule(), composite_climate_rule()],
+        }
+    }
+}
+
+#[cfg(test)]
 mod lan_command_tests {
     use super::command::Action;
     use super::management::{LanCommandError, parse_lan_command};
+    use super::rule_test_helpers::*;
+    use crate::model;
     #[test]
     fn decodes_chunked_http_bodies_for_lan_commands() {
         use crate::management::{ChunkedBody, decode_chunked_body};
@@ -1537,128 +1644,135 @@ mod lan_command_tests {
 
 
     #[test]
-    fn parses_valid_rules_toml_and_rejects_invalid_variants() {
-        let valid = r#"
-# Local lighting rules
-version = 1
+    fn compiled_tgc_round_trips_and_rejects_corruption() {
+        let ruleset = sample_ruleset();
+        let bytes = crate::rules::tgc::encode_ruleset(&ruleset).expect("encode");
+        assert!(bytes.starts_with(b"TGC1"));
+        assert_eq!(crate::rules::tgc::decode_ruleset(&bytes).unwrap(), ruleset);
 
-[[rule]]
-id = "dark_light"
-enabled = true
-trigger_device = "zb_c8da29fffe0b5a64"
-trigger_endpoint = 1
-trigger_property = "illuminance"
-op = "lt"
-threshold = 500.0
-hysteresis = 80.0
-cooldown_s = 15
-action_device = "ble_3cdc75723ee6"
-action_endpoint = 1
-action = "set_brightness"
-value = 80
+        // Corrupted checksum is rejected instead of running partial rules.
+        let mut bad_crc = bytes.clone();
+        *bad_crc.last_mut().unwrap() ^= 0x5a;
+        assert!(crate::rules::tgc::decode_ruleset(&bad_crc).is_err());
 
-[[rule]]
-id = "hot_switch"
-trigger_device = "*"
-trigger_property = "temperature"
-op = "ge"
-threshold = 30.5
-action_device = "zb_0102030405060708"
-action = "set_power"
-value = true
-"#;
-        let ruleset = crate::rules::parse_rules(valid).expect("valid rules");
-        assert_eq!(ruleset.version, 1);
-        assert_eq!(ruleset.rules.len(), 2);
-        assert_eq!(ruleset.rules[0].id, "dark_light");
-        assert_eq!(ruleset.rules[0].cooldown_s, 15);
-        assert_eq!(ruleset.rules[1].trigger_device, crate::rules::TriggerDevice::Any);
-        assert_eq!(ruleset.rules[1].cooldown_s, crate::rules::DEFAULT_COOLDOWN_S);
+        // Truncated / wrong magic artifacts are rejected.
+        assert!(crate::rules::tgc::decode_ruleset(&bytes[..bytes.len() - 1]).is_err());
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(crate::rules::tgc::decode_ruleset(&bad_magic).is_err());
 
-        // Protocol mismatch: set_brightness on zb_* must fail
-        let bad_proto = r#"
-version = 1
-[[rule]]
-id = "bad"
-trigger_device = "*"
-trigger_property = "illuminance"
-op = "lt"
-threshold = 100
-action_device = "zb_0102030405060708"
-action = "set_brightness"
-value = 50
-"#;
-        assert!(crate::rules::parse_rules(bad_proto).is_err());
+        // Base64 helpers used by the MQTT tgc-v1 payload round-trip exactly.
+        let encoded = crate::rules::tgc::base64_encode(&bytes);
+        let decoded = crate::rules::tgc::base64_decode(&encoded, bytes.len()).unwrap();
+        assert_eq!(decoded, bytes);
+        assert!(crate::rules::tgc::base64_decode("not base64!", 64).is_err());
 
-        // Brightness out of 0..=100
-        let bad_level = r#"
-version = 1
-[[rule]]
-id = "bad_lvl"
-trigger_device = "*"
-trigger_property = "illuminance"
-op = "lt"
-threshold = 100
-action_device = "ble_3cdc75723ee6"
-action = "set_brightness"
-value = 101
-"#;
-        assert!(crate::rules::parse_rules(bad_level).is_err());
+        // Rule count limit is enforced by the encoder too.
+        let too_many = crate::rules::RuleSet {
+            version: 1,
+            rules: (0..=crate::rules::MAX_RULES)
+                .map(|i| {
+                    let mut rule = dark_on_rule();
+                    rule.id = format!("r{i}");
+                    rule
+                })
+                .collect(),
+        };
+        assert!(crate::rules::tgc::encode_ruleset(&too_many).is_err());
+    }
 
-        // Duplicate rule IDs rejected
-        let dup = r#"
-version = 1
-[[rule]]
-id = "same"
-trigger_device = "*"
-trigger_property = "illuminance"
-op = "lt"
-threshold = 100
-action_device = "ble_3cdc75723ee6"
-action = "set_brightness"
-value = 50
+    #[test]
+    fn condition_vm_evaluates_boolean_expressions_with_bounded_stack() {
+        use crate::rules::vm::{ConstValue, Instr, Program, PropRef};
+        use crate::rules::{CompareOp, TriggerDevice};
 
-[[rule]]
-id = "same"
-trigger_device = "*"
-trigger_property = "illuminance"
-op = "gt"
-threshold = 200
-action_device = "ble_3cdc75723ee6"
-action = "set_brightness"
-value = 0
-"#;
-        assert!(crate::rules::parse_rules(dup).is_err());
+        let ruleset = sample_ruleset();
+        let program = &ruleset.rules[1].trigger;
+        assert_eq!(program.props.len(), 3);
+        let sensor =
+            model::DeviceId::from_ieee([0x64, 0x5a, 0x0b, 0xfe, 0xff, 0x29, 0xda, 0xc8]).unwrap();
+        let lamp =
+            model::DeviceId::from_ble([0x3c, 0xdc, 0x75, 0x72, 0x3e, 0xe6]).unwrap();
+        let temp = PropRef {
+            device: TriggerDevice::Exact(sensor),
+            endpoint: 1,
+            property: model::TEMPERATURE.name(),
+        };
+        let humidity = PropRef {
+            device: TriggerDevice::Exact(sensor),
+            endpoint: 1,
+            property: model::HUMIDITY.name(),
+        };
+        let power = PropRef {
+            device: TriggerDevice::Exact(lamp),
+            endpoint: 2,
+            property: model::POWER.name(),
+        };
+        let eval = |values: &[(PropRef, model::Value)]| {
+            program.eval(|needle| {
+                values
+                    .iter()
+                    .rev()
+                    .find(|(prop, _)| prop == needle)
+                    .map(|(_, value)| *value)
+            })
+        };
 
-        // Exceeding MAX_RULES rejected
-        let mut too_many = String::from("version = 1\n");
-        for i in 0..=crate::rules::MAX_RULES {
-            too_many.push_str(&format!(
-                "[[rule]]\nid = \"r{i}\"\ntrigger_device = \"*\"\ntrigger_property = \"illuminance\"\nop = \"lt\"\nthreshold = 100\naction_device = \"ble_3cdc75723ee6\"\naction = \"set_brightness\"\nvalue = 50\n"
-            ));
-        }
-        assert!(crate::rules::parse_rules(&too_many).is_err());
+        // Missing power still allows the left `and` branch to satisfy `or`.
+        assert!(!eval(&[(temp, model::Value::Number(29.0))]));
+        assert!(eval(&[
+            (temp, model::Value::Number(29.0)),
+            (humidity, model::Value::Number(70.0)),
+        ]));
+        assert!(!eval(&[
+            (temp, model::Value::Number(27.0)),
+            (humidity, model::Value::Number(70.0)),
+        ]));
+        assert!(eval(&[
+            (temp, model::Value::Number(27.0)),
+            (humidity, model::Value::Number(70.0)),
+            (power, model::Value::Bool(true)),
+        ]));
+        assert!(eval(&[
+            (temp, model::Value::Number(29.0)),
+            (humidity, model::Value::Number(90.0)),
+            (power, model::Value::Bool(true)),
+        ]));
+        // Wrong runtime type (text) fails closed instead of panicking.
+        assert!(!eval(&[(temp, model::Value::Text("hot"))]));
+
+        // `not` and parentheses precedence.
+        let temp_any = PropRef {
+            device: TriggerDevice::Any,
+            endpoint: 1,
+            property: model::TEMPERATURE.name(),
+        };
+        let negated = Program {
+            code: vec![
+                Instr::LoadProp(0),
+                Instr::LoadConst(0),
+                Instr::Compare(CompareOp::Gt),
+                Instr::LoadProp(0),
+                Instr::LoadConst(1),
+                Instr::Compare(CompareOp::Lt),
+                Instr::Or,
+                Instr::Not,
+            ],
+            consts: vec![ConstValue::Number(20.0), ConstValue::Number(5.0)],
+            props: vec![temp_any],
+        };
+        assert!(negated.eval(|_| Some(model::Value::Number(15.0))));
+        assert!(!negated.eval(|_| Some(model::Value::Number(25.0))));
+        assert!(!negated.eval(|_| Some(model::Value::Number(2.0))));
+        assert!(!negated.eval(|_| None));
     }
 
     #[test]
     fn rule_engine_enforces_hysteresis_cooldown_and_target_dedup() {
-        let toml = r#"
-version = 1
-[[rule]]
-id = "dark_on"
-trigger_device = "zb_c8da29fffe0b5a64"
-trigger_endpoint = 1
-trigger_property = "illuminance"
-op = "lt"
-threshold = 500.0
-hysteresis = 80.0
-cooldown_s = 10
-action_device = "ble_3cdc75723ee6"
-action_endpoint = 1
-action = "set_brightness"
-value = 80
-"#;
-        let ruleset = crate::rules::parse_rules(toml).unwrap();
+        let ruleset = crate::rules::RuleSet {
+            version: 1,
+            rules: vec![dark_on_rule()],
+        };
         let mut engine = crate::rules::RuleEngine::new(ruleset);
         let sensor: crate::model::DeviceId = "zb_c8da29fffe0b5a64".parse().unwrap();
         let lamp: crate::model::DeviceId = "ble_3cdc75723ee6".parse().unwrap();
@@ -1745,6 +1859,85 @@ value = 80
     }
 
     #[test]
+    fn rule_engine_evaluates_composite_conditions_on_dependency_events() {
+        let temp = exact("zb_c8da29fffe0b5a64", 1, model::TEMPERATURE.name());
+        let humidity = exact("zb_c8da29fffe0b5a64", 1, model::HUMIDITY.name());
+        let trigger = crate::rules::vm::Program {
+            code: vec![
+                crate::rules::vm::Instr::LoadProp(0),
+                crate::rules::vm::Instr::LoadConst(0),
+                crate::rules::vm::Instr::Compare(crate::rules::CompareOp::Ge),
+                crate::rules::vm::Instr::LoadProp(1),
+                crate::rules::vm::Instr::LoadConst(1),
+                crate::rules::vm::Instr::Compare(crate::rules::CompareOp::Lt),
+                crate::rules::vm::Instr::And,
+            ],
+            consts: vec![
+                crate::rules::vm::ConstValue::Number(28.0),
+                crate::rules::vm::ConstValue::Number(80.0),
+            ],
+            props: vec![temp, humidity],
+        };
+        let rule = crate::rules::Rule {
+            id: "climate_buzzer".to_string(),
+            enabled: true,
+            expression: "temperature >= 28 and humidity < 80".to_string(),
+            rearm: not_program(trigger.clone()),
+            trigger,
+            cooldown_s: 5,
+            action_device: "ble_3cdc75723ee6".parse().unwrap(),
+            action_endpoint: 2,
+            action: Action::SetPower(true),
+        };
+        let ruleset = crate::rules::RuleSet {
+            version: 1,
+            rules: vec![rule],
+        };
+        let mut engine = crate::rules::RuleEngine::new(ruleset);
+        let sensor: crate::model::DeviceId = "zb_c8da29fffe0b5a64".parse().unwrap();
+        let buzzer: crate::model::DeviceId = "ble_3cdc75723ee6".parse().unwrap();
+        let temp = |v: f32| crate::model::GatewayEvent::Property {
+            device: sensor,
+            endpoint: 1,
+            property: crate::model::TEMPERATURE,
+            value: crate::model::Value::Number(v),
+        };
+        let humidity = |v: f32| crate::model::GatewayEvent::Property {
+            device: sensor,
+            endpoint: 1,
+            property: crate::model::HUMIDITY,
+            value: crate::model::Value::Number(v),
+        };
+
+        // Buzzer online; temperature alone is not enough until humidity is known.
+        assert!(engine
+            .on_event(
+                crate::model::GatewayEvent::PeerPresence {
+                    device: buzzer,
+                    address: 0,
+                    online: true,
+                },
+                1_000,
+            )
+            .is_empty());
+        assert!(engine.on_event(temp(29.0), 2_000).is_empty());
+        let fired = engine.on_event(humidity(70.0), 3_000);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].rule_id, "climate_buzzer");
+        assert_eq!(fired[0].device, buzzer);
+        assert_eq!(fired[0].endpoint, 2);
+        assert_eq!(fired[0].action, crate::command::Action::SetPower(true));
+
+        // Humidity too high breaks the condition; lowering it again must wait for cooldown.
+        assert!(engine.on_event(humidity(90.0), 4_000).is_empty());
+        assert!(engine.on_event(humidity(70.0), 5_000).is_empty());
+        // After cooldown expires, the rearmed rule fires on the humidity update.
+        let fired2 = engine.on_event(humidity(60.0), 9_000);
+        assert_eq!(fired2.len(), 1);
+        assert_eq!(engine.total_fired(), 2);
+    }
+
+    #[test]
     fn verified_rules_file_writes_replaces_and_recovers_backup() {
         let dir = std::env::temp_dir().join(format!("tg-rules-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1752,27 +1945,28 @@ value = 80
 
         assert!(crate::storage_files::load_rules_file(&dir).unwrap().is_none());
 
-        let v1 = "version = 1\n";
+        let v1 = b"TGC1 first";
         crate::storage_files::write_rules_verified(&dir, v1).unwrap();
         assert_eq!(
-            crate::storage_files::load_rules_file(&dir).unwrap().as_deref(),
-            Some(v1)
+            crate::storage_files::load_rules_file(&dir).unwrap(),
+            Some(v1.to_vec())
         );
 
-        let v2 = "version = 1\n# updated\n";
+        let v2 = b"TGC1 second updated";
         crate::storage_files::write_rules_verified(&dir, v2).unwrap();
         assert_eq!(
-            crate::storage_files::load_rules_file(&dir).unwrap().as_deref(),
-            Some(v2)
+            crate::storage_files::load_rules_file(&dir).unwrap(),
+            Some(v2.to_vec())
         );
         assert!(!dir.join("rules.tmp").exists());
         assert!(!dir.join("rules.bak").exists());
+        assert!(dir.join("rules.tgc").exists());
 
-        // Simulate power loss after rename rules.toml -> rules.bak before rules.tmp -> rules.toml
-        std::fs::rename(dir.join("rules.toml"), dir.join("rules.bak")).unwrap();
+        // Simulate power loss after rename rules.tgc -> rules.bak before rules.tmp -> rules.tgc
+        std::fs::rename(dir.join("rules.tgc"), dir.join("rules.bak")).unwrap();
         assert_eq!(
-            crate::storage_files::load_rules_file(&dir).unwrap().as_deref(),
-            Some(v2)
+            crate::storage_files::load_rules_file(&dir).unwrap(),
+            Some(v2.to_vec())
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1874,19 +2068,181 @@ value = 80
     fn ui_page_cycles_and_qr_toggles_cleanly() {
         let _lock = crate::bus::TEST_LOCK.lock().unwrap();
         crate::bus::set_provisioning_active(false);
-        // Normalize back to Overview first
-        while crate::bus::ui_snapshot().page != crate::bus::UiPage::Overview {
+        // Normalize to HOME first.
+        while crate::bus::ui_snapshot().page != crate::bus::UiPage::Home {
             crate::bus::next_ui_page();
         }
+        assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Overview);
+        assert!(crate::bus::return_home());
+        assert_eq!(crate::bus::ui_snapshot().page, crate::bus::UiPage::Home);
+        assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Overview);
         assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Network);
         assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Storage);
-        assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Overview);
+        assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Home);
+
+        crate::bus::note_ui_activity();
+        let seq = crate::bus::ui_snapshot().activity_seq;
+        crate::bus::note_ui_activity();
+        assert_eq!(crate::bus::ui_snapshot().activity_seq, seq + 1);
 
         assert!(crate::bus::toggle_provisioning_qr());
         assert!(crate::bus::ui_snapshot().provisioning_active);
-        // Short press while QR is open returns to Overview
+        assert!(!crate::bus::ui_snapshot().provisioning_code_view);
+        // Short press on the full-screen QR switches to the provisioning code page.
+        crate::bus::next_ui_page();
+        assert!(crate::bus::ui_snapshot().provisioning_active);
+        assert!(crate::bus::ui_snapshot().provisioning_code_view);
+        // Next short press exits provisioning and enters page 1.
         assert_eq!(crate::bus::next_ui_page(), crate::bus::UiPage::Overview);
         assert!(!crate::bus::ui_snapshot().provisioning_active);
+        assert!(!crate::bus::ui_snapshot().provisioning_code_view);
+    }
+
+    #[test]
+    fn ui_render_home_clock_layout_and_wall_clock_format() {
+        use crate::ui_render::{RenderContext, Screen, format_wall_clock, render_screen};
+        let (date, time) = format_wall_clock(Some(1_798_430_700), true);
+        assert_eq!(date, "2026-12-28");
+        assert_eq!(time, "12:05");
+        let (date, time) = format_wall_clock(Some(1_798_430_700), false);
+        assert_eq!(date, "----------");
+        assert_eq!(time, "--:--");
+
+        let snap = crate::bus::UiSnapshot::default();
+        let ctx = RenderContext {
+            snapshot: &snap,
+            time: "12:05",
+            date: "2026-12-28",
+            banner: None,
+            provisioning_payload: None,
+        };
+        let home = render_screen(Screen::Home, &ctx);
+        // No topbar on HOME: page 0 and the first two pixels of page 1 are blank.
+        assert!(home.data[0].iter().all(|b| *b == 0));
+        assert!(home.data[1].iter().all(|b| (b & 0b11) == 0));
+        let time_pixels: u32 = home.data[1..5]
+            .iter()
+            .flatten()
+            .map(|b| b.count_ones())
+            .sum();
+        let date_pixels: u32 = home.data[5..8]
+            .iter()
+            .flatten()
+            .map(|b| b.count_ones())
+            .sum();
+        assert!(time_pixels > 80, "big time should be visible, got {time_pixels}");
+        assert!(date_pixels > 20, "big date should be visible, got {date_pixels}");
+    }
+
+    #[test]
+    fn ui_render_page_transitions_slide_and_home_morph() {
+        use crate::ui_render::{RenderContext, Screen, render_screen, transition_frame};
+        let snap = crate::bus::UiSnapshot {
+            wifi_ready: true,
+            zigbee_ready: true,
+            mqtt_ready: true,
+            ..crate::bus::UiSnapshot::default()
+        };
+        let ctx = RenderContext {
+            snapshot: &snap,
+            time: "20:37",
+            date: "2026-12-28",
+            banner: None,
+            provisioning_payload: None,
+        };
+        let home = render_screen(Screen::Home, &ctx);
+        let overview = render_screen(Screen::Overview, &ctx);
+        let network = render_screen(Screen::Network, &ctx);
+
+        assert_eq!(transition_frame(Screen::Home, Screen::Overview, 0.0, &ctx), home);
+        assert_eq!(transition_frame(Screen::Home, Screen::Overview, 1.0, &ctx), overview);
+        assert_eq!(transition_frame(Screen::Overview, Screen::Home, 0.0, &ctx), overview);
+        assert_eq!(transition_frame(Screen::Overview, Screen::Home, 1.0, &ctx), home);
+        assert_eq!(transition_frame(Screen::Overview, Screen::Network, 0.0, &ctx), overview);
+        assert_eq!(transition_frame(Screen::Overview, Screen::Network, 1.0, &ctx), network);
+
+        let mid = transition_frame(Screen::Overview, Screen::Network, 0.5, &ctx);
+        assert_ne!(mid, overview);
+        assert_ne!(mid, network);
+        // Info-to-info slide keeps the topbar fixed.
+        assert_eq!(mid.data[0], overview.data[0]);
+
+        let mid_home = transition_frame(Screen::Home, Screen::Overview, 0.5, &ctx);
+        assert_ne!(mid_home, home);
+        assert_ne!(mid_home, overview);
+        let icon_pixels: u32 = mid_home.data[0].iter().map(|b| b.count_ones() as u32).sum();
+        assert!(icon_pixels > 0, "topbar icons should have dropped in");
+
+        // Topbar icon state changes the page frame.
+        let snap_wifi_off = crate::bus::UiSnapshot {
+            wifi_ready: false,
+            zigbee_ready: true,
+            mqtt_ready: true,
+            ..crate::bus::UiSnapshot::default()
+        };
+        let ctx_off = RenderContext {
+            snapshot: &snap_wifi_off,
+            time: "20:37",
+            date: "2026-12-28",
+            banner: None,
+            provisioning_payload: None,
+        };
+        assert_ne!(render_screen(Screen::Overview, &ctx_off), overview);
+    }
+
+    #[test]
+    fn ui_render_provisioning_code_banner_and_power_alert() {
+        use crate::ui_render::{RenderContext, Screen, render_screen, transition_frame};
+        let snap = crate::bus::UiSnapshot::default();
+        let payload = "tg://prov?v=1&gw=tinygate-dev&t=fe0b-99";
+        let ctx = RenderContext {
+            snapshot: &snap,
+            time: "20:37",
+            date: "2026-12-28",
+            banner: None,
+            provisioning_payload: Some(payload),
+        };
+        let qr = render_screen(Screen::ProvQr, &ctx);
+        let code = render_screen(Screen::ProvCode, &ctx);
+        let qr_pixels: u32 = qr.data.iter().flatten().map(|b| b.count_ones()).sum();
+        let code_pixels: u32 = code.data.iter().flatten().map(|b| b.count_ones()).sum();
+        assert!(qr_pixels > 100);
+        assert!(code_pixels > 50);
+        assert_ne!(qr, code);
+        // Provisioning code page keeps the topbar and carries payload text.
+        assert!(code.data[0].iter().any(|b| *b != 0));
+        assert_eq!(transition_frame(Screen::ProvQr, Screen::ProvCode, 0.0, &ctx), qr);
+        assert_eq!(transition_frame(Screen::ProvQr, Screen::ProvCode, 1.0, &ctx), code);
+        assert_ne!(
+            transition_frame(Screen::ProvQr, Screen::ProvCode, 0.5, &ctx),
+            qr
+        );
+
+        let ctx_banner = RenderContext {
+            banner: Some("ZB PAIRING OPEN 60S"),
+            ..RenderContext {
+                snapshot: &snap,
+                time: "20:37",
+                date: "2026-12-28",
+                banner: None,
+                provisioning_payload: Some(payload),
+            }
+        };
+        assert_ne!(
+            render_screen(Screen::Overview, &ctx_banner),
+            render_screen(Screen::Overview, &ctx)
+        );
+
+        let unsafe_power = render_screen(Screen::PowerAlert(false), &ctx);
+        let safe_power = render_screen(Screen::PowerAlert(true), &ctx);
+        assert_ne!(unsafe_power, safe_power);
+        let power_pixels: u32 = unsafe_power
+            .data
+            .iter()
+            .flatten()
+            .map(|b| b.count_ones())
+            .sum();
+        assert!(power_pixels > 50);
     }
 }
 
@@ -1980,25 +2336,173 @@ fn ble_set_power_ep2_supported_across_journal_runner_lan_mqtt_and_rules() {
     let dec = uplink::translate::parse_gateway_command(mqtt_ok, "gw-1", Some(2000)).unwrap();
     assert!(matches!(dec, uplink::translate::CommandDecision::Submit(ref c) if c.endpoint == 2 && c.action == command::Action::SetPower(true)));
 
-    // 4. Rules parser allows BLE set_power on EP2, rejects EP1
-    let toml_ok = r#"
-version = 1
-[[rule]]
-id = "high_temp_buzzer"
-trigger_device = "zb_c8da29fffe0b5a64"
-trigger_endpoint = 1
-trigger_property = "temperature"
-op = "gt"
-threshold = 30.0
-action_device = "ble_3cdc75723ee6"
-action_endpoint = 2
-action = "set_power"
-value = true
-"#;
-    let parsed_rules = rules::parse_rules(toml_ok).unwrap();
-    assert_eq!(parsed_rules.rules.len(), 1);
-    assert_eq!(parsed_rules.rules[0].action_endpoint, 2);
-    assert_eq!(parsed_rules.rules[0].action, command::Action::SetPower(true));
+    // 4. Compiled tgc supports BLE EP2 set_power and round-trips through the artifact
+    let rule = rules::Rule {
+        id: "high_temp_buzzer".to_string(),
+        enabled: true,
+        expression: "temperature(zb_c8da29fffe0b5a64:1) > 30".to_string(),
+        trigger: rule_test_helpers::compare_program(
+            rule_test_helpers::exact(
+                "zb_c8da29fffe0b5a64",
+                1,
+                model::TEMPERATURE.name(),
+            ),
+            rules::CompareOp::Gt,
+            30.0,
+        ),
+        rearm: rules::vm::Program {
+            code: vec![
+                rules::vm::Instr::LoadProp(0),
+                rules::vm::Instr::LoadConst(0),
+                rules::vm::Instr::Compare(rules::CompareOp::Le),
+            ],
+            consts: vec![rules::vm::ConstValue::Number(30.0)],
+            props: vec![rule_test_helpers::exact(
+                "zb_c8da29fffe0b5a64",
+                1,
+                model::TEMPERATURE.name(),
+            )],
+        },
+        cooldown_s: 30,
+        action_device: ble,
+        action_endpoint: 2,
+        action: command::Action::SetPower(true),
+    };
+    let ruleset = rules::RuleSet {
+        version: 1,
+        rules: vec![rule],
+    };
+    let encoded = rules::tgc::encode_ruleset(&ruleset).unwrap();
+    let decoded = rules::tgc::decode_ruleset(&encoded).unwrap();
+    assert_eq!(decoded, ruleset);
+    assert_eq!(decoded.rules[0].action_endpoint, 2);
+    assert_eq!(decoded.rules[0].action, command::Action::SetPower(true));
+}
+
+#[test]
+fn decodes_go_compiled_lighting_fixture() {
+    let bytes = include_bytes!("../fixtures/lighting_rules.tgc");
+    let ruleset = crate::rules::tgc::decode_ruleset(bytes).unwrap();
+    assert_eq!(ruleset.rules.len(), 2);
+    assert_eq!(ruleset.rules[0].id, "dark_auto_light");
+    assert_eq!(
+        ruleset.rules[0].expression,
+        "illuminance(zb_c8da29fffe0b5a64:1) < 500"
+    );
+    assert_eq!(ruleset.rules[0].action, command::Action::SetBrightness(80));
+    assert_eq!(ruleset.rules[0].cooldown_s, 10);
+    assert_eq!(
+        ruleset.rules[0].rearm.consts[0],
+        rules::vm::ConstValue::Number(580.0)
+    );
+    assert_eq!(ruleset.rules[1].id, "bright_auto_off");
+    assert_eq!(ruleset.rules[1].action, command::Action::SetBrightness(0));
+    assert_eq!(
+        ruleset.rules[1].rearm.consts[0],
+        rules::vm::ConstValue::Number(1100.0)
+    );
+    // Both encoders are deterministic and must produce byte-identical artifacts.
+    assert_eq!(rules::tgc::encode_ruleset(&ruleset).unwrap(), bytes);
+}
+
+#[test]
+fn rules_update_messages_validate_and_build_results() {
+    use crate::uplink::translate::{RulesDecision, parse_rules_update, rules_result_json};
+
+    let ruleset = crate::rule_test_helpers::sample_ruleset();
+    let tgc = crate::rules::tgc::encode_ruleset(&ruleset).unwrap();
+    let content = crate::rules::tgc::base64_encode(&tgc);
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "gateway_id": "gw-1",
+        "ruleset_id": "rules-1",
+        "revision": 3,
+        "format": "tgc-v1",
+        "content": content,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap();
+    match parse_rules_update(&bytes, "gw-1").unwrap() {
+        RulesDecision::Apply {
+            ruleset_id,
+            revision,
+            tgc: applied,
+        } => {
+            assert_eq!(ruleset_id, "rules-1");
+            assert_eq!(revision, 3);
+            assert_eq!(applied, tgc);
+            assert_eq!(crate::rules::tgc::decode_ruleset(&applied).unwrap(), ruleset);
+        }
+        _ => panic!("expected Apply"),
+    }
+
+    // Wrong gateway / unsupported format / invalid base64 / oversized content are rejects.
+    let mismatch = serde_json::json!({
+        "schema_version": 1,
+        "gateway_id": "gw-2",
+        "ruleset_id": "rules-1",
+        "revision": 4,
+        "format": "tgc-v1",
+        "content": content,
+    });
+    assert!(matches!(
+        parse_rules_update(&serde_json::to_vec(&mismatch).unwrap(), "gw-1").unwrap(),
+        RulesDecision::Reject { code: "INVALID_ARGUMENT", .. }
+    ));
+    let bad_format = serde_json::json!({
+        "schema_version": 1,
+        "gateway_id": "gw-1",
+        "ruleset_id": "rules-1",
+        "revision": 5,
+        "format": "tgscript-v1",
+        "content": "version 1\n",
+    });
+    assert!(matches!(
+        parse_rules_update(&serde_json::to_vec(&bad_format).unwrap(), "gw-1").unwrap(),
+        RulesDecision::Reject { code: "INVALID_ARGUMENT", .. }
+    ));
+    let bad_base64 = serde_json::json!({
+        "schema_version": 1,
+        "gateway_id": "gw-1",
+        "ruleset_id": "rules-1",
+        "revision": 5,
+        "format": "tgc-v1",
+        "content": "not base64!",
+    });
+    assert!(matches!(
+        parse_rules_update(&serde_json::to_vec(&bad_base64).unwrap(), "gw-1").unwrap(),
+        RulesDecision::Reject { code: "INVALID_ARGUMENT", .. }
+    ));
+    let too_large = serde_json::json!({
+        "schema_version": 1,
+        "gateway_id": "gw-1",
+        "ruleset_id": "rules-1",
+        "revision": 6,
+        "format": "tgc-v1",
+        "content": "A".repeat(crate::rules::tgc::MAX_REMOTE_TGC_BYTES.div_ceil(3) * 4 + 4),
+    });
+    assert!(matches!(
+        parse_rules_update(&serde_json::to_vec(&too_large).unwrap(), "gw-1").unwrap(),
+        RulesDecision::Reject { code: "PAYLOAD_TOO_LARGE", .. }
+    ));
+    assert!(parse_rules_update(b"not json", "gw-1").is_err());
+
+    let applied = rules_result_json("gw-1", "rules-1", 3, "applied", true, 1, None);
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["persisted"], true);
+    assert_eq!(applied["rule_count"], 1);
+    assert_eq!(applied["error"], serde_json::Value::Null);
+    let rejected = rules_result_json(
+        "gw-1",
+        "rules-1",
+        4,
+        "rejected",
+        false,
+        0,
+        Some(("INVALID_RULES", "line 2: bad")),
+    );
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["persisted"], false);
+    assert_eq!(rejected["error"]["code"], "INVALID_RULES");
 }
 
 

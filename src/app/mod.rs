@@ -155,7 +155,7 @@ fn spawn_ui(screen: Option<Ui>, boot_uptime_ms: u64, provisioning: Option<String
     };
     std::thread::Builder::new()
         .name("ui".into())
-        .stack_size(12 * 1024)
+        .stack_size(16 * 1024)
         .spawn(move || {
             UI_EXECUTOR
                 .init(Executor::new())
