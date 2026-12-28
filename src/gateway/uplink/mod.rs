@@ -12,12 +12,13 @@ use crate::drivers::sys;
 use crate::gateway::command;
 use crate::gateway::management::{self, FIRMWARE_VERSION, GatewayInfo};
 use crate::gateway::model::GatewayEvent;
+use crate::gateway::{bus, power, storage};
 use crate::gateway::uplink::client::{IncomingMessage, MqttClient, PlainTcp, Transport};
 use crate::gateway::uplink::mqtt::{ConnectConfig, MqttError, Will};
 use crate::gateway::uplink::translate::{CommandDecision, EventIdentity};
 use log::{debug, info, warn};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,7 @@ static OUTBOX: Mutex<Outbox> = Mutex::new(Outbox {
 });
 static IDENTITY: Mutex<Option<EventIdentity>> = Mutex::new(None);
 static SEQUENCE: AtomicU32 = AtomicU32::new(1);
+static MQTT_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -113,15 +115,21 @@ pub fn record_event(event: GatewayEvent) {
         warn!("uplink: event serialization failed");
         return;
     };
+    if !MQTT_CONNECTED.load(Ordering::Acquire) && storage::spool_offline_event(bytes.clone()) {
+        return;
+    }
     let mut outbox = lock(&OUTBOX);
     if outbox.events.len() >= EVENT_QUEUE_CAPACITY {
-        outbox.events.pop_front();
-        outbox.dropped = outbox.dropped.wrapping_add(1);
-        if outbox.dropped == 1 || outbox.dropped.is_multiple_of(16) {
-            warn!(
-                "uplink outbox full; dropped oldest event (total dropped {})",
-                outbox.dropped
-            );
+        if let Some(evicted) = outbox.events.pop_front()
+            && !storage::spool_offline_event(evicted)
+        {
+            outbox.dropped = outbox.dropped.wrapping_add(1);
+            if outbox.dropped == 1 || outbox.dropped.is_multiple_of(16) {
+                warn!(
+                    "uplink outbox full; dropped oldest event (total dropped {})",
+                    outbox.dropped
+                );
+            }
         }
     }
     outbox.events.push_back(bytes);
@@ -188,7 +196,7 @@ pub fn run_uplink() {
     let mut connection_seq: u64 = 0;
     let mut retry_delay = RECONNECT_DELAY;
     loop {
-        if management::ip().is_none() {
+        if power::is_shutting_down() || management::ip().is_none() {
             retry_delay = RECONNECT_DELAY;
             std::thread::sleep(Duration::from_secs(1));
             continue;
@@ -204,7 +212,11 @@ pub fn run_uplink() {
             boot_counter: info.boot_counter,
         };
         let started = Instant::now();
-        match run_session(&config, &identity, connection_seq) {
+        let session_result = run_session(&config, &identity, connection_seq);
+        MQTT_CONNECTED.store(false, Ordering::Release);
+        bus::set_mqtt_ready(false);
+            management::update(|state| state.set_mqtt_connected(false));
+        match session_result {
             Ok(()) => {
                 retry_delay = RECONNECT_DELAY;
             }
@@ -273,15 +285,19 @@ fn run_session(
     );
     publish_json(&mut client, &status_topic, &online, true)?;
     client.subscribe(&commands_topic, 1)?;
+    MQTT_CONNECTED.store(true, Ordering::Release);
+    bus::set_mqtt_ready(true);
+    management::update(|state| state.set_mqtt_connected(true));
     info!(
         "MQTT connected: gateway={} connection={} subscribed={}",
         identity.gateway_id, connection_id, commands_topic
     );
+    publish_live_snapshot(&mut client, identity, &events_topic)?;
 
     let mut last_status = Instant::now();
     let mut last_ping = Instant::now();
     loop {
-        if crate::gateway::management::ip().is_none() {
+        if power::is_shutting_down() || crate::gateway::management::ip().is_none() {
             return Err(MqttError::Closed);
         }
         publish_pending_results(&mut client, identity, &results_topic)?;
@@ -291,6 +307,17 @@ fn run_session(
                 break;
             };
             client.publish(&events_topic, &payload, 1, false)?;
+        }
+
+        // Rate-limited replay of persisted SD offline events (marked `replayed: true`).
+        if storage::has_offline_events() {
+            for _ in 0..2 {
+                let Some((payload, next_offset)) = storage::peek_offline_event() else {
+                    break;
+                };
+                client.publish(&events_topic, &payload, 1, false)?;
+                let _ = storage::ack_offline_event(next_offset);
+            }
         }
 
         for _ in 0..4 {
@@ -336,6 +363,24 @@ fn run_session(
     }
 }
 
+fn publish_live_snapshot<T: Transport>(
+    client: &mut MqttClient<T>,
+    identity: &EventIdentity,
+    events_topic: &str,
+) -> Result<(), MqttError> {
+    let occurred_at_ms = sys::unix_millis();
+    let uptime_ms = sys::system_info().map(|info| info.uptime_ms).unwrap_or(0);
+    for event in management::live_snapshot_events() {
+        let seq = u64::from(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        if let Some(value) =
+            translate::translate_event(identity, seq, occurred_at_ms, uptime_ms, event)
+        {
+            publish_json(client, events_topic, &value, false)?;
+        }
+    }
+    Ok(())
+}
+
 fn publish_json<T: Transport>(
     client: &mut MqttClient<T>,
     topic: &str,
@@ -352,6 +397,12 @@ fn publish_pending_results<T: Transport>(
     results_topic: &str,
 ) -> Result<(), MqttError> {
     for result in command::pending_results() {
+        if result.command.expires_at_ms.is_none() {
+            // Locally-originated commands (LAN HTTP / local rules) have no cloud DB row;
+            // acknowledge locally so NVS journal slots recycle cleanly without MQTT noise.
+            let _ = command::acknowledge(&result);
+            continue;
+        }
         let value = translate::command_result_json(&identity.gateway_id, &result);
         publish_json(client, results_topic, &value, false)?;
         if let Err(error) = command::acknowledge(&result) {

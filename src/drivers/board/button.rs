@@ -51,6 +51,7 @@ impl Button {
             sys::TG_BUTTON_RELEASE => "RELEASE",
             sys::TG_BUTTON_SHORT => "SHORT",
             sys::TG_BUTTON_LONG => "LONG",
+            sys::TG_BUTTON_DOUBLE => "DOUBLE",
             other => anyhow::bail!("Unknown button event: {other}"),
         };
         Ok(Some(Event {
@@ -58,6 +59,14 @@ impl Button {
             timestamp_ms: raw.timestamp_ms,
             held_ms: raw.held_ms,
         }))
+    }
+
+    pub fn set_double_click(&mut self, window_ms: u32) -> Result<()> {
+        self.lease.ensure()?;
+        check(
+            unsafe { sys::tg_button_set_double_click(window_ms) },
+            "Button double-click",
+        )
     }
 
     pub fn status(&self) -> Result<Status> {

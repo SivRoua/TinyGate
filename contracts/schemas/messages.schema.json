@@ -212,19 +212,40 @@
           "maxLength": 128
         },
         "action": {
-          "const": "set_power"
+          "enum": [
+            "set_power",
+            "set_brightness"
+          ]
         },
         "params": {
-          "type": "object",
-          "properties": {
-            "power": {
-              "type": "boolean"
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "power": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "power"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "brightness": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                }
+              },
+              "required": [
+                "brightness"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "power"
-          ],
-          "additionalProperties": false
+          ]
         },
         "timeout_ms": {
           "type": "integer",
@@ -238,7 +259,57 @@
         "action",
         "params"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "set_power"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "power": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "power"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "set_brightness"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "brightness": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100
+                  }
+                },
+                "required": [
+                  "brightness"
+                ]
+              }
+            }
+          }
+        }
+      ]
     },
     "Command": {
       "type": "object",
@@ -262,19 +333,40 @@
           "maxLength": 128
         },
         "action": {
-          "const": "set_power"
+          "enum": [
+            "set_power",
+            "set_brightness"
+          ]
         },
         "params": {
-          "type": "object",
-          "properties": {
-            "power": {
-              "type": "boolean"
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "power": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "power"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "brightness": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                }
+              },
+              "required": [
+                "brightness"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "power"
-          ],
-          "additionalProperties": false
+          ]
         },
         "status": {
           "type": "string",
@@ -348,26 +440,47 @@
         {
           "if": {
             "properties": {
-              "status": {
-                "type": "string",
-                "enum": [
-                  "failed",
-                  "expired"
-                ]
+              "action": {
+                "const": "set_power"
               }
             }
           },
           "then": {
             "properties": {
-              "error": {
-                "$ref": "#/$defs/Error"
+              "params": {
+                "properties": {
+                  "power": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "power"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "set_brightness"
               }
             }
           },
-          "else": {
+          "then": {
             "properties": {
-              "error": {
-                "type": "null"
+              "params": {
+                "properties": {
+                  "brightness": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100
+                  }
+                },
+                "required": [
+                  "brightness"
+                ]
               }
             }
           }
@@ -399,19 +512,40 @@
           "maxLength": 128
         },
         "action": {
-          "const": "set_power"
+          "enum": [
+            "set_power",
+            "set_brightness"
+          ]
         },
         "params": {
-          "type": "object",
-          "properties": {
-            "power": {
-              "type": "boolean"
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "power": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "power"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "brightness": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                }
+              },
+              "required": [
+                "brightness"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "power"
-          ],
-          "additionalProperties": false
+          ]
         },
         "issued_at_ms": {
           "type": "integer",
@@ -434,6 +568,56 @@
         "params",
         "issued_at_ms",
         "expires_at_ms"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "set_power"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "power": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "power"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "set_brightness"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "properties": {
+                  "brightness": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100
+                  }
+                },
+                "required": [
+                  "brightness"
+                ]
+              }
+            }
+          }
+        }
       ]
     },
     "Event": {
@@ -732,7 +916,38 @@
             "power": {
               "type": "boolean"
             }
-          }
+          },
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "power": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "power"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "brightness": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                }
+              },
+              "required": [
+                "brightness"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "error": {
           "anyOf": [

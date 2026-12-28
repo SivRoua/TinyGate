@@ -1,5 +1,5 @@
 //! Firmware composition root: board probes, identity, UI thread, main executor.
-use crate::drivers::board::{button, rgb};
+use crate::drivers::board::rgb;
 use crate::drivers::radio::connectivity;
 use crate::drivers::sys;
 use crate::gateway::management::{DEFAULT_HTTP_PORT, GatewayInfo};
@@ -32,16 +32,20 @@ pub fn run() -> Result<()> {
         identity.boot_counter
     );
 
-    let (provisioning, ble_name) = provisioning_plan(&identity);
-    if provisioning.is_some() {
+    let (qr_payload, show_qr_on_boot, ble_name) = provisioning_plan(&identity);
+    if show_qr_on_boot {
         bus::set_provisioning_active(true);
     }
     let local_info = local_gateway_info(&identity, &ble_name);
     let ble_store = gateway::settings::BleStore::open(nvs_partition);
-    spawn_ui(Ui::new(), boot_uptime_ms, provisioning.clone())?;
+    spawn_ui(Ui::new(), boot_uptime_ms, Some(qr_payload))?;
+    let boot_counter = identity.boot_counter;
     MAIN_EXECUTOR.init(Executor::new()).run(move |spawner| {
+        spawn(spawner, gateway::power::power_service_task());
+        spawn(spawner, gateway::button_service::button_service_task());
         spawn(spawner, gateway::zigbee::coordinator_service());
         spawn(spawner, local_service::local_service_task(local_info));
+        spawn(spawner, gateway::storage::rules_service_task(boot_counter));
         spawn(
             spawner,
             provisioning_service::provisioning_task(ble_name, ble_store),
@@ -56,16 +60,13 @@ pub fn run() -> Result<()> {
 // `_` prefix marks them as held for their lifetime side effect.
 struct Hardware {
     _rgb: Option<rgb::Rgb>,
-    _button: Option<button::Button>,
 }
 
 impl Hardware {
-    /// Probe all board peripherals, degrading each one on failure.
+    /// Probe passive board peripherals; active drivers (Power, Button, SdCard,
+    /// Display, Zigbee) are owned exclusively by their respective service tasks.
     fn probe() -> Self {
-        Self {
-            _rgb: probe_rgb(),
-            _button: probe_button(),
-        }
+        Self { _rgb: probe_rgb() }
     }
 }
 
@@ -101,19 +102,6 @@ fn probe_rgb() -> Option<rgb::Rgb> {
     }
 }
 
-fn probe_button() -> Option<button::Button> {
-    match button::Button::new() {
-        Ok(button) => {
-            info!("Button ready: GPIO9 -> GND, pull-up, debounce=30ms long=1000ms");
-            Some(button)
-        }
-        Err(err) => {
-            warn!("Button unavailable: {err:#}");
-            None
-        }
-    }
-}
-
 fn boot_identity() -> (identity::Identity, Option<EspDefaultNvsPartition>) {
     match EspDefaultNvsPartition::take() {
         Ok(partition) => {
@@ -130,20 +118,20 @@ fn boot_identity() -> (identity::Identity, Option<EspDefaultNvsPartition>) {
 /// Decide whether the panel must show the provisioning QR: no Wi-Fi uplink and
 /// no BLE terminal attached yet. Returns the QR payload (when needed) and the
 /// BLE advertising name for the provisioning service.
-fn provisioning_plan(identity: &identity::Identity) -> (Option<String>, String) {
+fn provisioning_plan(identity: &identity::Identity) -> (String, bool, String) {
     let mac = connectivity::mac();
     let ble_name = provisioning::ble_name(&mac);
     let wifi_has_ip = connectivity::wifi_has_ip();
     let ble_links = connectivity::ble_links();
-    if !provisioning::needs_provisioning(wifi_has_ip, ble_links) {
-        return (None, ble_name);
-    }
     let token = provisioning::token(&mac, identity.boot_counter);
     let payload = provisioning::qr_payload(identity.gateway_id(), &token);
-    info!(
-        "Provisioning required (wifi_has_ip={wifi_has_ip}, ble_links={ble_links}, ble_name={ble_name}): QR={payload}"
-    );
-    (Some(payload), ble_name)
+    let show_on_boot = provisioning::needs_provisioning(wifi_has_ip, ble_links);
+    if show_on_boot {
+        info!(
+            "Provisioning required (wifi_has_ip={wifi_has_ip}, ble_links={ble_links}, ble_name={ble_name}): QR={payload}"
+        );
+    }
+    (payload, show_on_boot, ble_name)
 }
 
 /// Identity and names used by the local mDNS/HTTP management service.

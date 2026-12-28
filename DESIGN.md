@@ -173,5 +173,26 @@
 - **不变**：Zigbee 行为、命令日志格式与保留规则、UI 快照与上云队列契约未改；C 侧文件未改动。
 - **验证**：宿主测试 14/14；`cargo check`、`cargo clippy --all-targets`、两个 crate 的 `cargo fmt --check` 通过。上板验证未执行。
 
+### 2026-12-27 M4 存储与本地规则、断网续传及 M5 贯穿硬件收口
 
+- **背景**：M1–M3/M5 基础通信跑通后，仍缺少 TF 卡挂载、本地 TCA 自动规则、MQTT 断网持久化续传，以及 Board3 的超级电容掉电保护、物理按键交互、多页 OLED、状态绿灯与芯片温度遥测。
+- **核心改动（Rust 主线单侧，零 `components/**` 修改）**：
+  - **M4 存储与本地规则**：新增 `drivers/board/sdcard.rs`（`Lease` 单所有者）、零依赖手写 `gateway/rules/`（`rules.toml` 子集解析 + TCA 引擎，支持迟滞、冷却、目标去重与目标在线门控）、`gateway/storage/`（`rules.tmp` → `sync_all` → 字节回读校验 → `rules.bak` 安全换盘；局域网 `GET/PUT /api/v1/rules`；`bus.rs` 独立 `RULES` 通道）。
+  - **M4/M3 断网续传与重连同步**：新增 `gateway/storage/spool.rs`（`/sdcard/offline.ndj` 128 KiB 有界配额 + `offline.pos` 游标，重连按 `"replayed": true` 限速回放并压缩归零，兼容 ESP-IDF FatFs 先删后建与关句柄截断语义）；MQTT 重连发布 `management::live_snapshot_events()` 实时快照以同步离线期间已连上的子设备在线态。
+  - **命令日志本地槽位回收**：在 `gateway/command/mod.rs` 新增 `acknowledge_local_results()`，局域网/本地规则命令（`expires_at_ms.is_none()`）本地确认回收 NVS 64 槽位，不再向云端 MQTT 误发 `command_results`。
+  - **M5 贯穿能力**：
+    - 掉电检测与保持：`drivers/board/power.rs`、`gateway/power_policy.rs`（启动 `GPIO14=HIGH` 自动 `Unarmed` 防 USB 误关机，观测到外电 `LOW` 后布防并 40 ms 去抖）、`gateway/power.rs`（掉电停上云 → 同步并安全卸载 `/sdcard` → 切 OLED 紧急页 → 释放 `GPIO18`）。
+    - Board3 绿灯与芯片温度：`drivers/board/led.rs`（`GPIO6`）、`drivers/board/temperature.rs`（SoC 内部温度），复用 `power_service_task` 零新增任务/栈开销，暴露至 `/api/v1/info` 与 OLED 第 2 页。
+    - 物理按键与多页 OLED：扩展 `drivers/board/button.rs` 双击接口，新增 `gateway/button_service.rs`（Board3 SW1 `GPIO7`：短按切 3 页 OLED、双击开 Zigbee 60 s 入网、长按切换配网 QR）；`ui/mod.rs` 保持唯一写屏路径，首页合并温湿度使 5 属性同屏可见；`local_service.rs` 新增 `POST /api/v1/zigbee/permit_join` 并规整浮点 JSON 至 2 位小数。
+- **边界不变**：严格遵守 `main -> app -> gateway -> drivers` 与 `ui -> drivers(display only)`；未改 `components/**` C 源码与 ABI 头文件。
+- **验证**：
+  - Host Tested：`tests/zigbee-host` **61/61 通过**。
+  - Build Verified：`riscv32imac-esp-espidf` 编译通过（App 占分区 58.80%）。
+  - Hardware Verified（ESP32-C6 Board3 + C6 Zigbee 节点 + S3 BLE 控制器 + Debian 暂存云）：TF 卡 4 GB 挂载、冷启动加载 2 条规则、光照自动调光、断网 6 条事件冷重启补传并压缩归零、LAN 与 Cloud 双向 Zigbee `set_power`（`0x0006`）回读确认、BLE `set_brightness` 控制、Board3 绿灯与 SoC 温度上板均实机通过。
+  - 补充实机验证与优化：Board3 SW1 物理按键三态及外电 5V 拔电显示紧急告警并关机已实机通过；为降低翻页体感延迟，将双击判定窗口从 400 ms 收紧至 250 ms、按键轮询 20 ms、OLED 刷新周期 50 ms（差分跳过空闲写屏）。待完成项：切回正式云端 `39.107.159.76:8883` TLS 终验。（注：实物蜂鸣器位于 ESP32-S3 `GPIO21`，C6 节点已恢复为纯传感器固件。）
 
+### 2026-12-27 ESP32-S3 蜂鸣器（GPIO21）BLE EP2 联动支持
+
+- **契约设计**：在既有 S3 BLE 控制器服务 `6f1a1001-...` 下新增可选特征 `6f1a1003-...`（Read / Write / WriteNoRsp / Indicate，1 字节 `0=OFF / 1=ON`），映射为同一 BLE 设备的 **端点 2 `power` 属性与 `set_power` 动作**；旧版仅含亮度特征的 S3 节点向下兼容（EP2 缺失时回 `UnsupportedAction`）。
+- **网关改动（Rust 单侧，零 C 修改）**：扩展 `ble_scan.rs`、`command/model.rs`、`journal/format.rs`（v3 `BLE_DEVICE && !BRIGHTNESS && endpoint==2` 零格式升级兼容）、`ble_command.rs`（`WritePower` + `on_power_indicated`）、`provisioning_service.rs`（自动发现/订阅/初读 `6f1a1003`）、`management.rs`、`uplink/translate.rs` 与 `rules/parser.rs`（支持 TF 卡本地规则跨协议控制 `ble_*` 端点 2 蜂鸣器）。
+- **验证**：`tests/zigbee-host` 63/63 全通过；`TinyGate`（C6）与 `TinyGate-DemoClient/s3-controller`（S3）固件均编译通过，已实机烧录 ESP32-S3（`COM6`）与 C6 网关（`/dev/ttyACM0`，直连正式云端 `39.107.159.76:8883` TLS），通过正式云端 API 完成 EP1 LED 60% 调光与 EP2 `GPIO21` 蜂鸣器 `ON -> OFF` 双向回执验证（全部 `succeeded`）。

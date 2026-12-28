@@ -1,4 +1,8 @@
-//! On-board peripherals: the parts soldered to the TinyGate board.
+//! Board-level C driver adapters.
 pub mod button;
-pub(crate) mod display;
+pub mod display;
+pub mod led;
+pub mod power;
 pub mod rgb;
+pub mod sdcard;
+pub mod temperature;

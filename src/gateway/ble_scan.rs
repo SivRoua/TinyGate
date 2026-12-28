@@ -16,6 +16,7 @@ pub const NOTIFY_MAX_BYTES: usize = 128;
 /// TinyGate S3 LED controller GATT service and brightness characteristic.
 pub const CONTROLLER_SERVICE_UUID: &str = "6f1a1001-7d3c-4c1e-9a7f-74696e796761";
 pub const BRIGHTNESS_CHAR_UUID: &str = "6f1a1002-7d3c-4c1e-9a7f-74696e796761";
+pub const BUZZER_CHAR_UUID: &str = "6f1a1003-7d3c-4c1e-9a7f-74696e796761";
 /// Client Characteristic Configuration descriptor UUID string from NimBLE.
 pub const CCCD_UUID: &str = "0x2902";
 
@@ -312,6 +313,14 @@ pub fn parse_control(data: &str) -> Option<TerminalCommand> {
         address,
         address_type,
     })
+}
+
+pub fn parse_power_value(data: &[u8]) -> Option<bool> {
+    match data {
+        [0] => Some(false),
+        [1] => Some(true),
+        _ => None,
+    }
 }
 
 pub fn parse_brightness_value(data: &[u8]) -> Option<u8> {

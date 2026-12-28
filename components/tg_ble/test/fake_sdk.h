@@ -54,6 +54,21 @@ void vTaskDelay(TickType_t ticks);
 #define BLE_GAP_EVENT_DISC 7
 #define BLE_GAP_EVENT_DISC_COMPLETE 8
 #define BLE_GAP_EVENT_NOTIFY_RX 12
+#define BLE_GAP_EVENT_SUBSCRIBE 13
+#define BLE_GAP_EVENT_ADV_COMPLETE 14
+#define BLE_GATT_ACCESS_OP_WRITE_CHR 1
+#define BLE_ATT_ERR_UNLIKELY 0x0e
+#define BLE_ATT_ERR_REQ_NOT_SUPPORTED 0x06
+#define BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN 0x0d
+#define BLE_GATT_CHR_F_WRITE 0x08
+#define BLE_GATT_CHR_F_WRITE_NO_RSP 0x04
+#define BLE_GATT_CHR_F_NOTIFY 0x10
+#define BLE_GATT_SVC_TYPE_PRIMARY 1
+#define BLE_HS_ADV_F_DISC_GEN 2
+#define BLE_HS_ADV_F_BREDR_UNSUP 4
+#define BLE_OWN_ADDR_PUBLIC 0
+#define BLE_GAP_CONN_MODE_UND 0
+#define BLE_GAP_DISC_MODE_GEN 0
 
 struct os_mbuf {
     const struct os_mbuf *next;
@@ -94,12 +109,38 @@ struct ble_gap_event {
         struct {int status; uint16_t conn_handle;} connect;
         struct {int reason; struct {uint16_t conn_handle;} conn;} disconnect;
         struct {uint16_t conn_handle, attr_handle; struct os_mbuf *om;} notify_rx;
+        struct {uint16_t attr_handle; uint8_t cur_notify;} subscribe;
     };
 };
 typedef int ble_gap_event_fn(struct ble_gap_event *event, void *arg);
 
 typedef struct {unsigned value;} ble_uuid_t;
 typedef union {ble_uuid_t u;} ble_uuid_any_t;
+typedef union { ble_uuid_t u; } ble_uuid128_t;
+#define BLE_UUID128_INIT(...) {{0}}
+struct ble_gatt_access_ctxt { int op; struct os_mbuf *om; };
+struct ble_gatt_chr_def {
+    const ble_uuid_t *uuid;
+    int (*access_cb)(uint16_t, uint16_t, struct ble_gatt_access_ctxt *, void *);
+    void *arg;
+    uint16_t flags;
+    uint16_t *val_handle;
+};
+struct ble_gatt_svc_def {
+    uint8_t type;
+    const ble_uuid_t *uuid;
+    const struct ble_gatt_chr_def *characteristics;
+};
+struct ble_hs_adv_fields {
+    uint8_t flags;
+    const ble_uuid128_t *uuids128;
+    uint8_t num_uuids128;
+    uint8_t uuids128_is_complete;
+    const uint8_t *name;
+    uint8_t name_len;
+    uint8_t name_is_complete;
+};
+struct ble_gap_adv_params { uint8_t conn_mode, disc_mode; uint16_t itvl_min, itvl_max; };
 struct ble_gatt_error {uint16_t status, att_handle;};
 struct ble_gatt_svc {uint16_t start_handle, end_handle; ble_uuid_any_t uuid;};
 struct ble_gatt_chr {uint16_t def_handle, val_handle; uint8_t properties; ble_uuid_any_t uuid;};
@@ -139,6 +180,17 @@ int ble_gattc_disc_all_dscs(uint16_t, uint16_t, uint16_t, ble_gatt_dsc_fn *, voi
 int ble_gattc_read(uint16_t, uint16_t, ble_gatt_attr_fn *, void *);
 int ble_gattc_write_flat(uint16_t, uint16_t, const void *, uint16_t, ble_gatt_attr_fn *, void *);
 char *ble_uuid_to_str(const ble_uuid_t *uuid, char *dst);
+struct os_mbuf *ble_hs_mbuf_from_flat(const void *data, uint16_t len);
+void os_mbuf_free_chain(struct os_mbuf *om);
+int ble_gatts_count_cfg(const struct ble_gatt_svc_def *svcs);
+int ble_gatts_add_svcs(const struct ble_gatt_svc_def *svcs);
+int ble_gatts_start(void);
+int ble_gap_adv_set_fields(const struct ble_hs_adv_fields *fields);
+int ble_gap_adv_rsp_set_fields(const struct ble_hs_adv_fields *fields);
+int ble_gap_adv_start(uint8_t own, const ble_addr_t *peer, int32_t duration,
+                      const struct ble_gap_adv_params *params, ble_gap_event_fn *cb, void *arg);
+int ble_gap_adv_stop(void);
+int ble_gatts_notify_custom(uint16_t conn, uint16_t handle, struct os_mbuf *om);
 
 typedef struct {
     ble_gap_event_fn *cb;
@@ -173,6 +225,13 @@ extern struct fake_sdk {
     unsigned write_calls, mtu_calls;
     uint16_t write_len, write_conn, write_handle, mtu_conn, mtu;
     uint8_t write_data[128];
+    int gatts_count_error, gatts_add_error, gatts_start_error;
+    int adv_fields_error, adv_rsp_error, adv_start_error, adv_stop_error, notify_error;
+    unsigned gatts_count_calls, gatts_add_calls, gatts_start_calls;
+    unsigned adv_fields_calls, adv_rsp_calls, adv_start_calls, adv_stop_calls;
+    unsigned mbuf_alloc_calls, mbuf_free_calls, notify_calls;
+    fake_gap_t adv;
+    const struct ble_gatt_svc_def *registered_svcs;
 } fake;
 
 void fake_reset(void);

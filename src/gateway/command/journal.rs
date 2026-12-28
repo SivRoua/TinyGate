@@ -1,9 +1,8 @@
 mod format;
 
-use super::{Outcome, ResultEvent, SetPower, SubmitError, Work, utc_now};
+use super::{Command, Outcome, Protocol, ResultEvent, SubmitError, Work, utc_now};
 use embassy_time::{Duration, Instant};
 use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition};
-use serde::{Deserialize, Serialize};
 
 // At most 148 bytes per new record. Budget seven 32-byte NVS entries per
 // record, leaving space in the 24 KiB partition for GC and other namespaces.
@@ -11,9 +10,9 @@ const SLOTS: usize = 64;
 const REMOTE_RETENTION_MS: u64 = 600_000;
 const LOCAL_RETENTION: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 struct Stored {
-    command: SetPower,
+    command: Command,
     outcome: Option<Outcome>,
     delivered: bool,
 }
@@ -28,6 +27,7 @@ struct Entry {
 pub(super) struct Journal {
     nvs: EspDefaultNvs,
     entries: Box<[Option<Entry>]>,
+    claims: [Option<String>; 2],
 }
 
 impl Journal {
@@ -54,12 +54,13 @@ impl Journal {
         Ok(Self {
             nvs,
             entries: entries.into_boxed_slice(),
+            claims: [None, None],
         })
     }
 
     pub fn enqueue(
         &mut self,
-        command: SetPower,
+        command: Command,
         local_deadline: Option<Instant>,
     ) -> Result<(), SubmitError> {
         if let Some(index) = self.find(&command.command_id) {
@@ -105,11 +106,19 @@ impl Journal {
         Ok(())
     }
 
-    pub fn next_work(&self, recovery: bool) -> Option<Work> {
+    pub fn next_work(&mut self, protocol: Protocol, recovery: bool) -> Option<Work> {
+        let slot = protocol_slot(protocol);
+        if self.claims[slot].is_some() {
+            return None;
+        }
         self.entries.iter().flatten().find_map(|entry| {
-            if entry.recovery != recovery || entry.stored.outcome.is_some_and(Outcome::terminal) {
+            if entry.recovery != recovery
+                || entry.stored.command.device.protocol() != protocol
+                || entry.stored.outcome.is_some_and(Outcome::terminal)
+            {
                 return None;
             }
+            self.claims[slot] = Some(entry.stored.command.command_id.clone());
             Some(Work {
                 command: entry.stored.command.clone(),
                 local_deadline: entry.local_deadline,
@@ -160,13 +169,21 @@ impl Journal {
         let Some(entry) = self.entries[index].as_ref() else {
             anyhow::bail!("command journal entry disappeared");
         };
+        let protocol = entry.stored.command.device.protocol();
         let mut stored = entry.stored.clone();
         if stored.outcome == Some(outcome) || stored.outcome.is_some_and(Outcome::terminal) {
             return Ok(());
         }
         stored.outcome = Some(outcome);
         stored.delivered = false;
-        self.write(index, stored)
+        self.write(index, stored)?;
+        if outcome.terminal() {
+            let slot = protocol_slot(protocol);
+            if self.claims[slot].as_deref() == Some(id) {
+                self.claims[slot] = None;
+            }
+        }
+        Ok(())
     }
 
     fn find(&self, id: &str) -> Option<usize> {
@@ -184,6 +201,13 @@ impl Journal {
         };
         entry.stored = stored;
         Ok(())
+    }
+}
+
+fn protocol_slot(protocol: Protocol) -> usize {
+    match protocol {
+        Protocol::Zigbee => 0,
+        Protocol::Ble => 1,
     }
 }
 
@@ -242,12 +266,12 @@ mod tests {
     use crate::gateway::command::Failure;
     use crate::gateway::model::DeviceId;
 
-    fn command() -> SetPower {
-        SetPower {
+    fn command() -> Command {
+        Command {
             command_id: "gateway-test".into(),
             device: DeviceId::from_ieee([1; 8]).unwrap(),
             endpoint: 2,
-            on: true,
+            action: crate::gateway::command::Action::SetPower(true),
             expires_at_ms: None,
         }
     }
@@ -268,8 +292,13 @@ mod tests {
         let terminal = Outcome::Failed(Failure::ExecutionUncertain);
         {
             let mut journal = Journal::open(partition.clone()).unwrap();
-            assert!(journal.next_work(false).is_none());
-            assert!(journal.next_work(true).unwrap().was_accepted);
+            assert!(journal.next_work(Protocol::Zigbee, false).is_none());
+            assert!(
+                journal
+                    .next_work(Protocol::Zigbee, true)
+                    .unwrap()
+                    .was_accepted
+            );
             journal.record(&command.command_id, terminal).unwrap();
             journal
                 .acknowledge(&ResultEvent {
@@ -279,7 +308,7 @@ mod tests {
                 .unwrap();
         }
         let mut journal = Journal::open(partition).unwrap();
-        assert!(journal.next_work(true).is_none());
+        assert!(journal.next_work(Protocol::Zigbee, true).is_none());
         let result = ResultEvent {
             command: command.clone(),
             outcome: terminal,
@@ -289,8 +318,8 @@ mod tests {
         assert!(journal.pending_results().is_empty());
         assert!(matches!(
             journal.enqueue(
-                SetPower {
-                    on: false,
+                Command {
+                    action: crate::gateway::command::Action::SetPower(false),
                     ..command.clone()
                 },
                 None
@@ -311,10 +340,15 @@ mod tests {
             delivered: false,
         };
         legacy.command.command_id = "x".repeat(crate::gateway::command::MAX_COMMAND_ID_BYTES);
-        nvs.set_blob("cmd00", &serde_json::to_vec(&legacy).unwrap())
-            .unwrap();
+        let encoded = legacy.encode().unwrap();
+        nvs.set_blob("cmd00", &encoded).unwrap();
         let mut journal = Journal::open(partition.clone()).unwrap();
-        assert!(journal.next_work(true).unwrap().was_accepted);
+        assert!(
+            journal
+                .next_work(Protocol::Zigbee, true)
+                .unwrap()
+                .was_accepted
+        );
         journal
             .record(&legacy.command.command_id, Outcome::Succeeded)
             .unwrap();
@@ -368,7 +402,7 @@ mod tests {
         let now = Instant::now();
         let mut entry = Entry {
             stored: Stored {
-                command: SetPower {
+                command: Command {
                     expires_at_ms: Some(expires),
                     ..command()
                 },
@@ -384,5 +418,65 @@ mod tests {
         assert!(entry.reclaimable(Some(expires + REMOTE_RETENTION_MS), now));
         entry.stored.delivered = false;
         assert!(!entry.reclaimable(Some(expires + REMOTE_RETENTION_MS), now));
+    }
+
+    #[test]
+    fn protocol_claims_are_isolated_and_terminal_record_releases_only_its_claim() {
+        let partition = EspDefaultNvsPartition::take().unwrap();
+        let mut journal = Journal::open(partition).unwrap();
+        let zb = Command::set_power(
+            "z".into(),
+            DeviceId::from_ieee([3; 8]).unwrap(),
+            1,
+            true,
+            None,
+        );
+        let zb_next = Command::set_power(
+            "z-next".into(),
+            DeviceId::from_ieee([5; 8]).unwrap(),
+            1,
+            false,
+            None,
+        );
+        let ble =
+            Command::set_brightness("b".into(), DeviceId::from_ble([4; 6]).unwrap(), 1, 50, None);
+        journal
+            .enqueue(zb.clone(), Some(Instant::now() + Duration::from_secs(5)))
+            .unwrap();
+        journal
+            .enqueue(zb_next, Some(Instant::now() + Duration::from_secs(5)))
+            .unwrap();
+        journal
+            .enqueue(ble.clone(), Some(Instant::now() + Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            journal
+                .next_work(Protocol::Zigbee, false)
+                .unwrap()
+                .command
+                .command_id,
+            "z"
+        );
+        assert!(journal.next_work(Protocol::Zigbee, false).is_none());
+        assert_eq!(
+            journal
+                .next_work(Protocol::Ble, false)
+                .unwrap()
+                .command
+                .command_id,
+            "b"
+        );
+        journal.record("z", Outcome::Accepted).unwrap();
+        assert!(journal.next_work(Protocol::Zigbee, false).is_none());
+        journal.record("z", Outcome::Succeeded).unwrap();
+        assert_eq!(
+            journal
+                .next_work(Protocol::Zigbee, false)
+                .unwrap()
+                .command
+                .command_id,
+            "z-next"
+        );
+        assert!(journal.next_work(Protocol::Ble, false).is_none());
     }
 }

@@ -47,12 +47,11 @@
   subscribe commands）；`backend` 账号只读，无法代发网关上行。
 - 服务端自动登记边缘子设备的改动见 TinyGate-Server PR（待部署）；当前远端目录仍只有种子设备。
 
-### P2 BLE 通用传感器协议与云端 BLE 命令仍待落地
+### P2 BLE 通用传感器协议仍待落地
 
 - 网关直连的 TinyGate BLE LED 控制器已通过 `ble_<12 hex>` `DeviceId` 发布 `device_presence`
   与 `brightness` 属性，可被本地管理与后端自动登记；App 可通过 BLE 会话控制亮度。
-- 其他 BLE 传感器/执行器的 GATT 协议尚未实现；`.ieee()` 仅对 Zigbee 有效，云端/局域网命令
-  目前仍只支持 Zigbee `set_power`，BLE 亮度尚未开放 `set_brightness` 命令动作。
+- 其他 BLE 传感器/执行器的 GATT 协议尚未实现；`.ieee()` 仅对 Zigbee 有效。BLE LED 控制器的 `set_brightness` 命令策略和 journal 已实现并通过 host tests，等待固件上板验证。
 
 ### P2 命令终态落盘失败后的阻塞
 

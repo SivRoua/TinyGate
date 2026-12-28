@@ -6,13 +6,11 @@
 //! mDNS read never stalls the Zigbee/UI executors.
 use crate::drivers::radio::wifi;
 use crate::drivers::sys::unix_seconds;
-use crate::gateway::command::{self, SetPower, SubmitError};
+use crate::gateway::command::{self, SubmitError};
 use crate::gateway::management::{self, GatewayInfo};
-use crate::gateway::model::DeviceId;
-use crate::gateway::{bus, mdns, uplink};
+use crate::gateway::{bus, mdns, storage, uplink};
 use embassy_time::{Duration, Ticker};
 use log::{info, warn};
-use serde::Deserialize;
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -39,6 +37,7 @@ pub async fn local_service_task(info: GatewayInfo) {
 
         let (has_ip, ip) = wifi::status();
         management::update(|state| state.set_network(has_ip, ip));
+        bus::set_ip(has_ip.then_some(ip));
         if has_ip && !started {
             started = true;
             let gateway_id = management::gateway_id().unwrap_or_default();
@@ -98,18 +97,12 @@ fn run_http() {
 fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
-    let body_start = loop {
+    let (head_end, decoded_body) = loop {
         let read = stream.read(&mut chunk)?;
         if read == 0 {
             return Ok(());
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if let Some(position) = find_header_end(&buffer) {
-            let length = content_length(&buffer[..position]);
-            if buffer.len() >= position + 4 + length {
-                break position + 4;
-            }
-        }
         if buffer.len() > HTTP_MAX_REQUEST {
             return write_json(
                 stream,
@@ -117,9 +110,29 @@ fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
                 &json!({"error": {"code": "PAYLOAD_TOO_LARGE", "message": "request too large"}}),
             );
         }
+        if let Some(position) = find_header_end(&buffer) {
+            let body_start = position + 4;
+            if is_chunked(&buffer[..position]) {
+                match management::decode_chunked_body(&buffer[body_start..]) {
+                    management::ChunkedBody::Complete(decoded) => break (position, decoded),
+                    management::ChunkedBody::Incomplete => continue,
+                    management::ChunkedBody::Invalid => {
+                        return write_json(
+                            stream,
+                            400,
+                            &json!({"error": {"code": "INVALID_ARGUMENT", "message": "invalid chunked body"}}),
+                        );
+                    }
+                }
+            } else {
+                let length = content_length(&buffer[..position]);
+                if buffer.len() >= body_start + length {
+                    break (position, buffer[body_start..body_start + length].to_vec());
+                }
+            }
+        }
     };
 
-    let head_end = body_start - 4;
     let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or_default();
@@ -127,9 +140,7 @@ fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
     let path = target.split('?').next().unwrap_or_default();
-    let body = &buffer[body_start..];
-    let body_len = content_length(&buffer[..head_end]).min(body.len());
-    let body = &body[..body_len];
+    let body = decoded_body.as_slice();
 
     match (method, path) {
         ("GET", "/api/v1/info") => match management::info_json() {
@@ -149,11 +160,22 @@ fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
             ),
         },
         ("POST", "/api/v1/commands") => handle_command(stream, body),
+        ("GET", "/api/v1/rules") => write_json(stream, 200, &storage::rules_status_json()),
+        ("PUT", "/api/v1/rules") => handle_put_rules(stream, body),
+        ("POST", "/api/v1/zigbee/permit_join") => {
+            crate::gateway::zigbee::request_permit_join();
+            crate::gateway::bus::set_ui_banner("ZB JOIN OPEN 60S", 4_000);
+            write_json(
+                stream,
+                202,
+                &json!({"status": "permit_join_requested", "duration_s": 60}),
+            )
+        }
         ("OPTIONS", _) => {
             write_response(stream, 204, "text/plain", b"")?;
             Ok(())
         }
-        (_, "/api/v1/info" | "/api/v1/devices" | "/api/v1/commands") => write_json(
+        (_, "/api/v1/info" | "/api/v1/devices" | "/api/v1/commands" | "/api/v1/rules" | "/api/v1/zigbee/permit_join") => write_json(
             stream,
             405,
             &json!({"error": {"code": "METHOD_NOT_ALLOWED", "message": "method not allowed"}}),
@@ -166,60 +188,30 @@ fn handle_connection(stream: &mut TcpStream) -> std::io::Result<()> {
     }
 }
 
-#[derive(Deserialize)]
-struct CommandRequest {
-    device_id: String,
-    endpoint: u8,
-    action: String,
-    power: bool,
-    timeout_ms: Option<u64>,
-}
-
 fn handle_command(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
-    let request: CommandRequest = match serde_json::from_slice(body) {
-        Ok(request) => request,
-        Err(_) => {
+    let (mut command, timeout_ms) = match management::parse_lan_command(body) {
+        Ok(value) => value,
+        Err(management::LanCommandError::InvalidArgument) => {
             return write_json(
                 stream,
                 400,
                 &json!({"error": {"code": "INVALID_ARGUMENT", "message": "invalid JSON body"}}),
             );
         }
-    };
-    if request.action != "set_power" {
-        return write_json(
-            stream,
-            422,
-            &json!({"error": {"code": "UNSUPPORTED_ACTION", "message": "only set_power is supported"}}),
-        );
-    }
-    let timeout_ms = request.timeout_ms.unwrap_or(5000);
-    if !(100..=30_000).contains(&timeout_ms) || !(1..=240).contains(&request.endpoint) {
-        return write_json(
-            stream,
-            400,
-            &json!({"error": {"code": "INVALID_ARGUMENT", "message": "invalid endpoint or timeout_ms"}}),
-        );
-    }
-    let Ok(device) = request.device_id.parse::<DeviceId>() else {
-        return write_json(
-            stream,
-            400,
-            &json!({"error": {"code": "INVALID_ARGUMENT", "message": "invalid device_id"}}),
-        );
+        Err(management::LanCommandError::UnsupportedAction) => {
+            return write_json(
+                stream,
+                422,
+                &json!({"error": {"code": "UNSUPPORTED_ACTION", "message": "action does not match device protocol"}}),
+            );
+        }
     };
     let command_id = format!(
         "lan-{}-{}",
         unix_seconds().unwrap_or(0),
         COMMAND_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    let command = SetPower {
-        command_id: command_id.clone(),
-        device,
-        endpoint: request.endpoint,
-        on: request.power,
-        expires_at_ms: None,
-    };
+    command.command_id = command_id.clone();
     match command::submit_local(command, timeout_ms) {
         Ok(()) => write_json(
             stream,
@@ -249,8 +241,66 @@ fn handle_command(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
     }
 }
 
+fn handle_put_rules(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+    let raw_toml = match std::str::from_utf8(body) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            return write_json(
+                stream,
+                400,
+                &json!({"error": {"code": "INVALID_ARGUMENT", "message": "rules body must be valid UTF-8 TOML"}}),
+            );
+        }
+    };
+    match storage::update_rules_toml(raw_toml) {
+        Ok(result) => write_json(
+            stream,
+            200,
+            &json!({
+                "status": "ok",
+                "persisted": result.persisted,
+                "rule_count": result.rule_count,
+                "warning": result.warning,
+            }),
+        ),
+        Err(storage::UpdateError::InvalidRules(message)) => write_json(
+            stream,
+            400,
+            &json!({"error": {"code": "INVALID_ARGUMENT", "message": message}}),
+        ),
+        Err(storage::UpdateError::Busy) => write_json(
+            stream,
+            409,
+            &json!({"error": {"code": "BUSY", "message": "another rules update is in progress"}}),
+        ),
+        Err(storage::UpdateError::Storage(message)) => write_json(
+            stream,
+            503,
+            &json!({"error": {"code": "STORAGE_ERROR", "message": message}}),
+        ),
+        Err(storage::UpdateError::Timeout) => write_json(
+            stream,
+            503,
+            &json!({"error": {"code": "UNAVAILABLE", "message": "rules service timed out"}}),
+        ),
+    }
+}
+
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn is_chunked(headers: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines() {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn content_length(headers: &[u8]) -> usize {

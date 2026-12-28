@@ -7,8 +7,12 @@
 //! Each service owns one C driver (single-task serialization contract),
 //! runs as an `embassy_executor` task, and publishes typed observations on
 //! the shared [`bus`]. The UI task is the only screen writer.
+pub mod ble_command;
 pub mod ble_scan;
 pub mod bus;
+pub mod power_policy;
+pub mod power;
+pub mod button_service;
 pub mod command;
 pub mod identity;
 pub mod local_service;
@@ -17,7 +21,9 @@ pub mod mdns;
 pub mod model;
 pub mod provisioning;
 pub mod provisioning_service;
+pub mod rules;
 pub mod settings;
+pub mod storage;
 pub mod uplink;
 pub mod wifi_keepalive;
 pub mod zigbee;

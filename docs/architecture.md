@@ -25,7 +25,7 @@ src/
   gateway/                产品领域与能力服务
     model.rs              DeviceId / Property / Value / GatewayEvent
     bus.rs                UI 最新快照和独立上云队列
-    command/              set_power 入口、Store seam 与持久化结果
+    command/              跨协议命令词汇、Store seam 与持久化结果
     identity.rs           gateway_id、boot_counter、boot_id、seq
     zigbee/               协调器任务 + 策略状态机
       service.rs          服务编排、状态分发与共享时序表
@@ -40,8 +40,7 @@ src/
     mod.rs                图标、状态页文本、低优先级 UI 任务
 ```
 
-Wi-Fi、BLE、SD、电源与温度驱动随 M3–M5 落地时再加回
-`drivers/`，不在主线预建空封装。
+Wi-Fi 与 BLE provisioning 驱动已由对应能力接入 `drivers/`；SD、电源与温度驱动待其里程碑实现时再加入，不在主线预建空封装。
 
 ## 依赖方向
 
@@ -97,7 +96,7 @@ C 事件队列 ──> Zigbee 服务 ──> GatewayEvent ──┬─> UI 最�
 
 短地址、ZCL 事务号和 C 队列溢出恢复由 Zigbee 服务处理。上云队列满时丢弃新观测并增加 `uplink_dropped()`，UI 快照继续更新。命令发出之前持久化受理状态，终态先落盘，再由调用方通过 `pending_results()` 读取、在交付成功后调用 `acknowledge()`。确认旧状态不会移除更新的终态。
 
-调用方可使用 `command::submit_local` 发起带单调时钟超时的本地控制。后端命令使用 `command::submit` 和 UTC 到期时间，接入方在对时后调用 `set_network_time`。NVS 日志最多保留 64 条命令，每条新记录最多 148 字节，并兼容读取旧 JSON 记录。云端命令按契约至少保留到到期后 10 分钟，本地命令在本地截止时间后保留 60 秒。只有已确认交付且超过保留期的终态才能复用槽位，所有槽位仍有保留要求时返回 `SubmitError::Full`。记录更新走 ESP-IDF 的同键版本更新。MQTT 发布、回执确认和时钟同步由上云服务接入。
+调用方可使用 `command::submit_local` 发起带单调时钟超时的本地控制。后端命令使用 `command::submit` 和 UTC 到期时间，接入方在对时后调用 `set_network_time`。NVS 日志最多保留 64 条命令，每条新记录最多 148 字节；读取兼容 v1 JSON 与 v2 二进制，写入 v3 二进制。Zigbee 与 BLE 各自最多持有一个 volatile dispatch claim。云端命令按契约至少保留到到期后 10 分钟，本地命令在本地截止时间后保留 60 秒。只有已确认交付且超过保留期的终态才能复用槽位，所有槽位仍有保留要求时返回 `SubmitError::Full`。记录更新走 ESP-IDF 的同键版本更新。MQTT 发布、回执确认和时钟同步由上云服务接入。
 
 ## 掉电保存契约
 
@@ -113,11 +112,11 @@ C 事件队列 ──> Zigbee 服务 ──> GatewayEvent ──┬─> UI 最�
 
 | 里程碑 | 能力 | 代码落点 | 状态 |
 | --- | --- | --- | --- |
-| M1 | Zigbee 接入观察、身份、UI 状态页 | `gateway/zigbee/`、`gateway/identity.rs`、`ui/` | Implemented；Host Tested；Hardware Verified 待上板 |
-| M2 | Zigbee 本地 `set_power`、回读确认、命令去重与结果交付 | `gateway/command/`、`gateway/zigbee/` | Implemented；Host Tested；Hardware Verified 待上板 |
-| M3 | Wi-Fi + MQTT 上云：events/status/commands/results、心跳、断网补传 | `gateway/uplink/`（Wi-Fi 走现有 `drivers/radio/wifi.rs`） | In Progress：events/status/commands/command_results、LWT/心跳、TLS 已实现；本地 Mosquitto + Go 后端与远端 8883 实机验证，持久离线补传待做 |
-| M4 | SD 上的 `rules.toml` 本地 TCA、离线队列持久化 | `gateway/rules/`、`gateway/storage/`、`drivers/board/sdcard.rs`（届时新增） | Planned |
-| M5 | BLE 执行设备接入与 GATT 控制 | `gateway/ble.rs`、`drivers/radio/ble.rs`（届时新增） | Planned |
-| 贯穿 | 掉电保持：mains-loss 检测 + 快速保存窗口、按键交互、配网 | `gateway/power.rs`、`ui/`、`drivers/board/power.rs`（届时新增） | Planned |
+| M1 | Zigbee 接入观察、身份、UI 状态页 | `gateway/zigbee/`、`gateway/identity.rs`、`ui/` | Hardware Verified（C6 主板 + C6 温湿光照节点联调通过） |
+| M2 | Zigbee `set_power`、回读确认、命令去重与结果交付 | `gateway/command/`、`gateway/zigbee/` | Hardware Verified（LAN 与 Cloud MQTT 双向控制 C6 副板 On/Off `0x0006` 实机回读通过） |
+| M3 | Wi-Fi + MQTT 上云：events/status/commands/results、心跳、断网补传、重连在线同步 | `gateway/uplink/`、`drivers/radio/wifi.rs` | Hardware Verified（含断网 TF 卡缓存、冷重启回放 `replayed: true` 与压缩归零；已完成正式云端 `39.107.159.76:8883` TLS 1.2 实机联调验收） |
+| M4 | SD 上的 `rules.toml` 本地 TCA、离线队列持久化 | `gateway/rules/`、`gateway/storage/`、`drivers/board/sdcard.rs` | Hardware Verified（4 GB FAT32 TF 卡冷启动加载、光照触发自动调光与断网续传实机通过） |
+| M5 | BLE 控制器亮度命令 | `gateway/ble_command.rs`、`gateway/provisioning_service.rs`、`drivers/radio/ble_provision.rs` | Hardware Verified（ESP32-S3 BLE EP1 LED 调光 + EP2 `GPIO21` 蜂鸣器开关，经正式云端 TLS/局域网/规则全链路实机通过） |
+| 贯穿 | 掉电保持、物理按键交互、3 页 OLED、Board3 绿灯、芯片温度、配网 | `gateway/power*.rs`、`gateway/button_service.rs`、`ui/`、`drivers/board/{power,button,led,temperature}.rs` | Hardware Verified（Board3 上电防误关机、SW1 短按/双击/长按、3 页 OLED、绿灯、芯片温度，以及外电 5V 拔电告警卸载并自动关机均已实机验证；超容保持毫秒数未定量标定，不承诺具体时长） |
 
 未落地的能力只在文档中占位，不在 `src/` 里建空模块；实现时按上表落点新增目录。
